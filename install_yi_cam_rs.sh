@@ -25,6 +25,7 @@ cat <<'__YI_EOF__' > "$APP_DIR/src/main.rs"
 mod app;
 mod labels;
 mod live_view;
+mod wifi;
 mod yi_protocol;
 
 use app::YiCamApp;
@@ -505,8 +506,12 @@ impl YiClient {
             .next()
             .ok_or_else(|| anyhow!("유효한 IP 주소를 찾지 못했습니다: {addr_str}"))?;
 
-        let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
-            .with_context(|| format!("카메라({addr_str})에 연결할 수 없습니다. YDXJ_ Wi-Fi 연결을 확인하세요."))?;
+        let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4))
+            .with_context(|| {
+                format!(
+                    "카메라({addr_str})에 연결할 수 없습니다. YDXJ_ Wi-Fi 연결 상태와 다른 기기(스마트폰 앱) 연결 해제 여부를 확인하세요."
+                )
+            })?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -522,6 +527,9 @@ impl YiClient {
         let (resp, _) = client.raw_request(&json!({ "msg_id": 257, "token": 0 }), 257)?;
         let rval = resp.get("rval").and_then(Value::as_i64).unwrap_or(-1);
         if rval != 0 {
+            if rval == -21 || rval == -3 {
+                bail!("다른 기기(스마트폰 앱 등)가 이미 카메라에 연결되어 있습니다. 스마트폰 앱에서 [연결 해제]를 누른 뒤 다시 시도하세요. (코드: {rval})");
+            }
             bail!("{}", error_message_ko(rval));
         }
         let token = resp.get("param").and_then(Value::as_i64).unwrap_or(0);
@@ -530,6 +538,28 @@ impl YiClient {
         }
         client.token = token;
         Ok(client)
+    }
+
+    /// Wi-Fi 전환 직후 DHCP 할당 지연을 고려해 최대 max_attempts회 재시도한다.
+    pub fn connect_with_retry(host: &str, port: u16, max_attempts: usize) -> Result<Self> {
+        let mut last_err = None;
+        for attempt in 0..max_attempts.max(1) {
+            match Self::connect(host, port) {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    // 다른 기기 점유(-21/-3) 오류는 즉시 안내
+                    if msg.contains("이미 카메라에 연결") {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_millis(900));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("카메라 연결에 실패했습니다.")))
     }
 
     pub fn host(&self) -> &str {
@@ -1553,6 +1583,361 @@ pub fn launch_external_player(rtsp_url: &str) -> Result<String, String> {
 }
 __YI_EOF__
 
+cat <<'__YI_EOF__' > "$APP_DIR/src/wifi.rs"
+use anyhow::{anyhow, bail, Result};
+use std::collections::HashMap;
+use std::process::Command;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetwork {
+    pub ssid: String,
+    pub signal: u8,
+    pub security: String,
+    pub active: bool,
+}
+
+impl WifiNetwork {
+    pub fn is_yi_camera(&self) -> bool {
+        let up = self.ssid.to_ascii_uppercase();
+        up.starts_with("YDXJ_") || up.starts_with("YDXJ") || up.starts_with("YI_")
+    }
+}
+
+/// 현재 연결된 Wi-Fi SSID 조회 (Linux Mint NetworkManager `nmcli` / macOS `networksetup`).
+pub fn current_wifi_ssid() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        let dev = macos_wifi_device()?;
+        let out = Command::new("networksetup")
+            .args(["-getairportnetwork", &dev])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let ssid = text.split_once(':')?.1.trim();
+        if ssid.is_empty() || text.contains("not associated") {
+            None
+        } else {
+            Some(ssid.to_string())
+        }
+    } else {
+        let out = Command::new("nmcli")
+            .env("LC_MESSAGES", "C")
+            .args(["-t", "-f", "ACTIVE,SSID", "dev", "wifi"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        for line in text.lines() {
+            let fields = split_nmcli_terse_line(line);
+            if fields.len() >= 2 && (fields[0] == "yes" || fields[0] == "예") {
+                let ssid = fields[1].trim();
+                if !ssid.is_empty() {
+                    return Some(ssid.to_string());
+                }
+            }
+        }
+        None
+    }
+}
+
+/// 주변 Wi-Fi 목록 스캔 (`YDXJ_` 카메라 Wi-Fi를 최상단에 우선 정렬).
+pub fn scan_wifi_networks() -> Result<Vec<WifiNetwork>> {
+    if cfg!(target_os = "macos") {
+        scan_wifi_macos()
+    } else {
+        scan_wifi_nmcli()
+    }
+}
+
+fn scan_wifi_nmcli() -> Result<Vec<WifiNetwork>> {
+    if Command::new("nmcli").arg("--version").output().is_err() {
+        bail!("nmcli(NetworkManager)를 찾지 못했습니다. 시스템 Wi-Fi 메뉴에서 YDXJ_ 네트워크에 직접 연결해 주세요.");
+    }
+
+    // rescan 시도 후 실패(예: 직전 스캔 쿨다운)하면 캐시 목록으로 폴백
+    let mut out = Command::new("nmcli")
+        .env("LC_MESSAGES", "C")
+        .args([
+            "-t",
+            "-f",
+            "ACTIVE,SSID,SIGNAL,SECURITY",
+            "dev",
+            "wifi",
+            "list",
+            "--rescan",
+            "yes",
+        ])
+        .output()?;
+
+    if !out.status.success() {
+        if let Ok(cached) = Command::new("nmcli")
+            .env("LC_MESSAGES", "C")
+            .args(["-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
+            .output()
+        {
+            if cached.status.success() {
+                out = cached;
+            }
+        }
+    }
+
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        bail!(
+            "Wi-Fi 스캔 실패: {}",
+            if err.is_empty() {
+                "Wi-Fi가 켜져 있는지 확인하세요."
+            } else {
+                &err
+            }
+        );
+    }
+
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(parse_nmcli_wifi_list(&text))
+}
+
+pub fn parse_nmcli_wifi_list(text: &str) -> Vec<WifiNetwork> {
+    let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+    for line in text.lines() {
+        let fields = split_nmcli_terse_line(line);
+        if fields.len() < 4 {
+            continue;
+        }
+        let active = fields[0] == "yes" || fields[0] == "예";
+        let ssid = fields[1].trim().to_string();
+        if ssid.is_empty() || ssid == "--" {
+            continue;
+        }
+        let signal = fields[2].trim().parse::<u8>().unwrap_or(0);
+        let security = fields[3].trim().to_string();
+
+        by_ssid
+            .entry(ssid.clone())
+            .and_modify(|e| {
+                if active {
+                    e.active = true;
+                }
+                if signal > e.signal {
+                    e.signal = signal;
+                }
+            })
+            .or_insert(WifiNetwork {
+                ssid,
+                signal,
+                security,
+                active,
+            });
+    }
+
+    let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
+    list.sort_by(|a, b| {
+        b.is_yi_camera()
+            .cmp(&a.is_yi_camera())
+            .then_with(|| b.active.cmp(&a.active))
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    list
+}
+
+/// nmcli `-t` 출력에서 `\:` 이스케이프를 보존하며 `:` 기준으로 필드를 분리한다.
+pub fn split_nmcli_terse_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut cur = String::new();
+    let mut escaped = false;
+    for ch in line.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if ch == ':' {
+            fields.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(ch);
+        }
+    }
+    fields.push(cur);
+    fields
+}
+
+/// 지정한 SSID Wi-Fi에 연결한다 (Linux Mint `nmcli` / macOS `networksetup`).
+pub fn connect_wifi_network(ssid: &str, password: &str) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        let dev = macos_wifi_device()
+            .ok_or_else(|| anyhow!("macOS Wi-Fi 인터페이스를 찾지 못했습니다."))?;
+        let mut cmd = Command::new("networksetup");
+        cmd.args(["-setairportnetwork", &dev, ssid]);
+        if !password.is_empty() {
+            cmd.arg(password);
+        }
+        let out = cmd.output()?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        if !out.status.success() || stdout.contains("Failed") || stdout.contains("Error") {
+            bail!(
+                "Wi-Fi 연결 실패 ({ssid}): {} {}",
+                stdout.trim(),
+                stderr.trim()
+            );
+        }
+        Ok(())
+    } else {
+        // 1차: nmcli dev wifi connect <SSID> password <PW>
+        let mut args = vec!["dev", "wifi", "connect", ssid];
+        if !password.is_empty() {
+            args.push("password");
+            args.push(password);
+        }
+        let out = Command::new("nmcli").args(&args).output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+
+        // 기존 손상된 프로필이 있으면 삭제 후 재시도
+        let _ = Command::new("nmcli")
+            .args(["connection", "delete", "id", ssid])
+            .output();
+        let retry = Command::new("nmcli").args(&args).output()?;
+        if retry.status.success() {
+            return Ok(());
+        }
+
+        let err = String::from_utf8_lossy(&retry.stderr).trim().to_string();
+        let out_msg = String::from_utf8_lossy(&retry.stdout).trim().to_string();
+        bail!(
+            "Wi-Fi({ssid}) 연결 실패: {} {}",
+            err,
+            out_msg
+        );
+    }
+}
+
+/// 이전에 사용하던 일반 Wi-Fi 프로필로 빠르게 복귀.
+pub fn reconnect_saved_wifi(ssid: &str) -> Result<()> {
+    if cfg!(target_os = "macos") {
+        connect_wifi_network(ssid, "")
+    } else {
+        let out = Command::new("nmcli")
+            .args(["connection", "up", "id", ssid])
+            .output()?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            bail!("이전 Wi-Fi({ssid}) 복귀 실패: {err}")
+        }
+    }
+}
+
+fn macos_wifi_device() -> Option<String> {
+    let out = Command::new("networksetup")
+        .arg("-listallhardwareports")
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut next_is_wifi = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.contains("Hardware Port: Wi-Fi") || trimmed.contains("Hardware Port: AirPort") {
+            next_is_wifi = true;
+        } else if next_is_wifi && trimmed.starts_with("Device:") {
+            return Some(trimmed.trim_start_matches("Device:").trim().to_string());
+        } else if trimmed.is_empty() {
+            next_is_wifi = false;
+        }
+    }
+    Some("en0".to_string())
+}
+
+fn scan_wifi_macos() -> Result<Vec<WifiNetwork>> {
+    let airport = "/System/Library/PrivateFrameworks/Apple80211.framework/Versions/Current/Resources/airport";
+    if let Ok(out) = Command::new(airport).arg("-s").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let cur = current_wifi_ssid();
+            let mut by_ssid: HashMap<String, WifiNetwork> = HashMap::new();
+            for line in text.lines().skip(1) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // BSSID(xx:xx:xx:xx:xx:xx) 앞부분이 SSID
+                if let Some(mac_pos) = find_mac_index(trimmed) {
+                    let ssid = trimmed[..mac_pos].trim().to_string();
+                    if ssid.is_empty() {
+                        continue;
+                    }
+                    let active = cur.as_deref() == Some(ssid.as_str());
+                    by_ssid.entry(ssid.clone()).or_insert(WifiNetwork {
+                        ssid,
+                        signal: 80,
+                        security: "WPA2".to_string(),
+                        active,
+                    });
+                }
+            }
+            let mut list: Vec<WifiNetwork> = by_ssid.into_values().collect();
+            list.sort_by(|a, b| b.is_yi_camera().cmp(&a.is_yi_camera()).then_with(|| a.ssid.cmp(&b.ssid)));
+            return Ok(list);
+        }
+    }
+    bail!("macOS에서 Wi-Fi 자동 스캔을 사용할 수 없습니다. 상단 Wi-Fi 메뉴에서 YDXJ_ 네트워크에 직접 연결해 주세요.")
+}
+
+fn find_mac_index(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    if b.len() < 17 {
+        return None;
+    }
+    for i in 0..=b.len() - 17 {
+        let seg = &b[i..i + 17];
+        let is_mac = seg[2] == b':'
+            && seg[5] == b':'
+            && seg[8] == b':'
+            && seg[11] == b':'
+            && seg[14] == b':'
+            && seg
+                .iter()
+                .enumerate()
+                .all(|(idx, ch)| idx % 3 == 2 || ch.is_ascii_hexdigit());
+        if is_mac {
+            return Some(i);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nmcli_wifi_list_and_prioritizes_ydxj() {
+        let sample = "\
+yes:HomeWifi:82:WPA2
+no:Cafe\\:5G:65:WPA2
+no:YDXJ_1234567:74:WPA2
+no:YDXJ_1234567:50:WPA2
+no::40:WPA2
+";
+        let list = parse_nmcli_wifi_list(sample);
+        assert_eq!(list.len(), 3);
+        assert_eq!(list[0].ssid, "YDXJ_1234567");
+        assert!(list[0].is_yi_camera());
+        assert_eq!(list[0].signal, 74);
+        assert_eq!(list[1].ssid, "HomeWifi");
+        assert!(list[1].active);
+        assert_eq!(list[2].ssid, "Cafe:5G");
+    }
+}
+__YI_EOF__
+
 cat <<'__YI_EOF__' > "$APP_DIR/src/app.rs"
 use eframe::egui;
 use serde::{Deserialize, Serialize};
@@ -1567,16 +1952,25 @@ use crate::labels::{
     CaptureCategory, ShootMode, EDITABLE_KEYS_ORDER,
 };
 use crate::live_view::{launch_external_player, LiveViewReceiver};
+use crate::wifi::{
+    connect_wifi_network, current_wifi_ssid, reconnect_saved_wifi, scan_wifi_networks, WifiNetwork,
+};
 use crate::yi_protocol::{
     download_file_http, list_media_via_http, BatteryInfo, MediaItem, MediaKind, SdSpaceInfo,
     SettingOptions, YiClient, DEFAULT_HOST, DEFAULT_PORT,
 };
+
+fn default_wifi_password() -> String {
+    "1234567890".to_string()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppConfig {
     host: String,
     download_dir: PathBuf,
     auto_sync_clock: bool,
+    #[serde(default = "default_wifi_password")]
+    wifi_password: String,
 }
 
 impl Default for AppConfig {
@@ -1589,6 +1983,7 @@ impl Default for AppConfig {
             host: DEFAULT_HOST.to_string(),
             download_dir: dl,
             auto_sync_clock: true,
+            wifi_password: default_wifi_password(),
         }
     }
 }
@@ -1634,6 +2029,19 @@ enum GalleryFilter {
 }
 
 enum WorkerCmd {
+    ScanWifi,
+    AutoConnectYiWifi {
+        password: String,
+        host: String,
+        auto_sync_clock: bool,
+    },
+    ConnectWifiAndCamera {
+        ssid: String,
+        password: String,
+        host: String,
+        auto_sync_clock: bool,
+    },
+    RestorePreviousWifi(String),
     Connect { host: String, auto_sync_clock: bool },
     Disconnect,
     RestartLiveView,
@@ -1657,6 +2065,15 @@ enum WorkerCmd {
 }
 
 enum WorkerEvent {
+    WifiScanned {
+        current_ssid: Option<String>,
+        networks: Vec<WifiNetwork>,
+    },
+    WifiStatus {
+        current_ssid: Option<String>,
+        message: String,
+    },
+    PreviousWifiSaved(String),
     Connected {
         host: String,
         settings: BTreeMap<String, String>,
@@ -1728,6 +2145,11 @@ pub struct YiCamApp {
     connected: bool,
     busy: bool,
 
+    current_ssid: Option<String>,
+    previous_wifi_ssid: Option<String>,
+    wifi_networks: Vec<WifiNetwork>,
+    scanning_wifi: bool,
+
     settings: BTreeMap<String, String>,
     tl_video_options: Vec<String>,
     tl_photo_options: Vec<String>,
@@ -1770,12 +2192,19 @@ impl YiCamApp {
         let (evt_tx, evt_rx) = mpsc::channel::<WorkerEvent>();
         spawn_worker(cmd_rx, evt_tx);
 
+        // 앱 시작 시 주변 Wi-Fi 및 현재 연결 상태를 자동 스캔한다.
+        let _ = cmd_tx.send(WorkerCmd::ScanWifi);
+
         Self {
             config,
             tab: Tab::Control,
             gallery_filter: GalleryFilter::All,
             connected: false,
             busy: false,
+            current_ssid: None,
+            previous_wifi_ssid: None,
+            wifi_networks: Vec::new(),
+            scanning_wifi: true,
             settings: BTreeMap::new(),
             tl_video_options: ["0.5", "1", "2", "5", "10", "30", "60"]
                 .iter()
@@ -1803,7 +2232,7 @@ impl YiCamApp {
             active_options: None,
             pending_delete: None,
             confirm_format_sd: false,
-            status_banner: "카메라 Wi-Fi(YDXJ_*)에 연결한 뒤 [카메라 연결] 버튼을 누르세요.".to_string(),
+            status_banner: "주변 YDXJ_ 카메라 Wi-Fi를 찾는 중...".to_string(),
             error_banner: None,
             live_receiver: None,
             live_texture: None,
@@ -2071,13 +2500,39 @@ impl YiCamApp {
                     self.start_live_receiver(rtsp_url);
                     self.status_banner = "라이브뷰 스트림을 다시 연결했습니다.".to_string();
                 }
+                WorkerEvent::WifiScanned {
+                    current_ssid,
+                    networks,
+                } => {
+                    self.scanning_wifi = false;
+                    self.current_ssid = current_ssid;
+                    let yi_count = networks.iter().filter(|n| n.is_yi_camera()).count();
+                    self.wifi_networks = networks;
+                    self.status_banner = if yi_count > 0 {
+                        format!("Yi 카메라 Wi-Fi {yi_count}개를 찾았습니다. 아래 버튼을 눌러 연결하세요.")
+                    } else {
+                        "주변 Wi-Fi 스캔 완료 (YDXJ_ 카메라 Wi-Fi가 안 보이면 카메라 Wi-Fi 버튼을 눌러 켜세요.)".to_string()
+                    };
+                }
+                WorkerEvent::WifiStatus {
+                    current_ssid,
+                    message,
+                } => {
+                    self.current_ssid = current_ssid;
+                    self.status_banner = message;
+                }
+                WorkerEvent::PreviousWifiSaved(prev) => {
+                    self.previous_wifi_ssid = Some(prev);
+                }
                 WorkerEvent::Info(msg) => {
                     self.busy = false;
+                    self.scanning_wifi = false;
                     self.error_banner = None;
                     self.status_banner = msg;
                 }
                 WorkerEvent::Error(err) => {
                     self.busy = false;
+                    self.scanning_wifi = false;
                     self.loading_gallery = false;
                     self.is_photo_capturing = false;
                     self.is_saving_media = false;
@@ -2753,20 +3208,200 @@ impl eframe::App for YiCamApp {
 
         egui::CentralPanel::default().show(ctx, |ui| {
             if !self.connected {
-                ui.vertical_centered(|ui| {
-                    ui.add_space(60.0);
-                    ui.heading("샤오미 Yi 1세대 액션캠 (YDXJ01XY)");
+                egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.add_space(12.0);
-                    ui.label("1. 액션캠 전원을 켜고 측면 Wi-Fi 버튼을 눌러 파란 LED를 켜세요.");
-                    ui.label("2. Linux Mint Wi-Fi 메뉴에서 YDXJ_... 네트워크(기본 비번: 1234567890)에 연결하세요.");
-                    ui.label("3. 상단의 [카메라 연결] 버튼을 누르면 실시간 라이브뷰·촬영·다운로드가 활성화됩니다.");
-                    ui.add_space(16.0);
-                    if ui
-                        .checkbox(&mut self.config.auto_sync_clock, "연결 시 카메라 시계 자동 동기화")
-                        .changed()
-                    {
-                        save_app_config(&self.config);
-                    }
+                    ui.heading("샤오미 Yi 1세대 액션캠 연결 (YDXJ01XY)");
+                    ui.add_space(8.0);
+
+                    // 현재 Wi-Fi 상태 카드
+                    ui.group(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.strong("현재 PC Wi-Fi:");
+                            match &self.current_ssid {
+                                Some(ssid) => {
+                                    let is_yi = ssid.to_ascii_uppercase().starts_with("YDXJ");
+                                    ui.colored_label(
+                                        if is_yi {
+                                            egui::Color32::from_rgb(139, 195, 74)
+                                        } else {
+                                            egui::Color32::from_rgb(255, 202, 40)
+                                        },
+                                        if is_yi {
+                                            format!("{ssid} (Yi 카메라 Wi-Fi 연결됨)")
+                                        } else {
+                                            format!("{ssid} (일반 Wi-Fi)")
+                                        },
+                                    );
+                                }
+                                None => {
+                                    ui.label("연결된 Wi-Fi 없음 또는 조회 불가");
+                                }
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(
+                                        !self.scanning_wifi && !self.busy,
+                                        egui::Button::new(if self.scanning_wifi {
+                                            "Wi-Fi 스캔 중..."
+                                        } else {
+                                            "주변 Wi-Fi 다시 찾기"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    self.scanning_wifi = true;
+                                    self.error_banner = None;
+                                    let _ = self.cmd_tx.send(WorkerCmd::ScanWifi);
+                                }
+                                if let Some(prev) = self.previous_wifi_ssid.clone() {
+                                    if self.current_ssid.as_deref() != Some(prev.as_str())
+                                        && ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                egui::Button::new(format!("이전 Wi-Fi({prev})로 복귀")),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.busy = true;
+                                        let _ = self.cmd_tx.send(WorkerCmd::RestorePreviousWifi(prev));
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.label("카메라 Wi-Fi 비밀번호:");
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.config.wifi_password)
+                                        .desired_width(140.0),
+                                )
+                                .changed()
+                            {
+                                save_app_config(&self.config);
+                            }
+                            ui.separator();
+                            if ui
+                                .checkbox(&mut self.config.auto_sync_clock, "연결 시 카메라 시계 자동 동기화")
+                                .changed()
+                            {
+                                save_app_config(&self.config);
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let auto_btn = egui::Button::new(
+                                egui::RichText::new("YDXJ_ Wi-Fi 자동 검색 및 카메라 연결")
+                                    .size(15.0)
+                                    .color(egui::Color32::BLACK),
+                            )
+                            .fill(egui::Color32::from_rgb(139, 195, 74))
+                            .min_size(egui::vec2(280.0, 38.0));
+
+                            if ui.add_enabled(!self.busy, auto_btn).clicked() {
+                                self.busy = true;
+                                self.error_banner = None;
+                                self.status_banner = "YDXJ_ 카메라 Wi-Fi 검색 및 연결 중...".to_string();
+                                let _ = self.cmd_tx.send(WorkerCmd::AutoConnectYiWifi {
+                                    password: self.config.wifi_password.clone(),
+                                    host: self.config.host.trim().to_string(),
+                                    auto_sync_clock: self.config.auto_sync_clock,
+                                });
+                            }
+
+                            if ui
+                                .add_enabled(
+                                    !self.busy,
+                                    egui::Button::new("이미 Wi-Fi 연결됨 → 카메라 바로 접속")
+                                        .min_size(egui::vec2(240.0, 38.0)),
+                                )
+                                .clicked()
+                            {
+                                self.busy = true;
+                                self.error_banner = None;
+                                self.status_banner = format!("카메라({})에 바로 접속 중...", self.config.host);
+                                let _ = self.cmd_tx.send(WorkerCmd::Connect {
+                                    host: self.config.host.trim().to_string(),
+                                    auto_sync_clock: self.config.auto_sync_clock,
+                                });
+                            }
+                        });
+                    });
+
+                    ui.add_space(10.0);
+
+                    // 검색된 Wi-Fi 목록 (YDXJ_ 카메라 최상단)
+                    ui.group(|ui| {
+                        ui.strong("검색된 주변 Wi-Fi 목록 (클릭해 바로 연결)");
+                        ui.add_space(4.0);
+                        if self.scanning_wifi {
+                            ui.label("주변 Wi-Fi 신호를 검색하는 중...");
+                        } else if self.wifi_networks.is_empty() {
+                            ui.label("검색된 Wi-Fi가 없습니다. [주변 Wi-Fi 다시 찾기]를 눌러 보세요.");
+                        } else {
+                            let networks = self.wifi_networks.clone();
+                            for net in networks.into_iter().take(12) {
+                                ui.horizontal(|ui| {
+                                    if net.is_yi_camera() {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(139, 195, 74),
+                                            format!("[Yi 카메라] {}", net.ssid),
+                                        );
+                                    } else {
+                                        ui.label(&net.ssid);
+                                    }
+                                    ui.label(format!("신호 {}%", net.signal));
+                                    if !net.security.is_empty() {
+                                        ui.label(format!("({})", net.security));
+                                    }
+                                    if net.active {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(129, 212, 250),
+                                            "현재 연결됨",
+                                        );
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        let label = if net.active && net.is_yi_camera() {
+                                            "카메라 바로 접속"
+                                        } else {
+                                            "Wi-Fi 연결 + 카메라 접속"
+                                        };
+                                        if ui
+                                            .add_enabled(!self.busy, egui::Button::new(label))
+                                            .clicked()
+                                        {
+                                            self.busy = true;
+                                            self.error_banner = None;
+                                            if net.active {
+                                                let _ = self.cmd_tx.send(WorkerCmd::Connect {
+                                                    host: self.config.host.trim().to_string(),
+                                                    auto_sync_clock: self.config.auto_sync_clock,
+                                                });
+                                            } else {
+                                                self.status_banner =
+                                                    format!("{} Wi-Fi 연결 후 카메라 접속 중...", net.ssid);
+                                                let _ = self.cmd_tx.send(WorkerCmd::ConnectWifiAndCamera {
+                                                    ssid: net.ssid.clone(),
+                                                    password: self.config.wifi_password.clone(),
+                                                    host: self.config.host.trim().to_string(),
+                                                    auto_sync_clock: self.config.auto_sync_clock,
+                                                });
+                                            }
+                                        }
+                                    });
+                                });
+                                ui.separator();
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.colored_label(
+                        egui::Color32::from_rgb(176, 190, 197),
+                        "팁: 스마트폰 앱이 백그라운드로 카메라에 연결되어 있으면 PC 연결이 거부될 수 있습니다. PC로 연결하기 전에 스마트폰 앱에서 [연결 해제]를 눌러 주세요.",
+                    );
                 });
             } else {
                 match self.tab {
@@ -2779,7 +3414,7 @@ impl eframe::App for YiCamApp {
 
         self.render_modals(ctx);
 
-        if self.connected || self.busy || !self.download_progress.is_empty() {
+        if self.connected || self.busy || self.scanning_wifi || !self.download_progress.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -2789,6 +3424,66 @@ impl Drop for YiCamApp {
     fn drop(&mut self) {
         self.stop_live_receiver();
         let _ = self.cmd_tx.send(WorkerCmd::Disconnect);
+    }
+}
+
+fn establish_camera_session(
+    host: &str,
+    auto_sync_clock: bool,
+    retries: usize,
+    evt_tx: &Sender<WorkerEvent>,
+) -> Option<(YiClient, bool)> {
+    match YiClient::connect_with_retry(host, DEFAULT_PORT, retries) {
+        Ok(mut c) => {
+            let clock_note = if auto_sync_clock {
+                match c.sync_clock_now() {
+                    Ok(t) => format!(" (시간 동기화: {t})"),
+                    Err(_) => String::new(),
+                }
+            } else {
+                String::new()
+            };
+            let settings = c.get_all_settings().unwrap_or_default();
+            let tl_video_options = c.fetch_timelapse_video_options();
+            let tl_photo_options = c.fetch_timelapse_photo_options();
+            let battery = c.get_battery().ok();
+            let sd_space = c.get_sd_space().ok();
+            let is_recording = settings.get("app_status").map(String::as_str) == Some("record");
+            let is_tl_photo =
+                settings.get("precise_cont_capturing").map(String::as_str) == Some("on");
+            let record_secs = if is_recording {
+                c.get_record_time_seconds().unwrap_or(0)
+            } else {
+                0
+            };
+            let vf_started = c.start_live_view().is_ok();
+            let host_str = c.host().to_string();
+            let _ = evt_tx.send(WorkerEvent::Connected {
+                host: host_str,
+                settings,
+                tl_video_options,
+                tl_photo_options,
+                battery,
+                sd_space,
+                is_recording,
+                is_tl_photo,
+                record_secs,
+                vf_started,
+                message: format!("카메라 연결 완료{clock_note}"),
+            });
+            Some((c, is_tl_photo))
+        }
+        Err(e) => {
+            let cur_hint = match current_wifi_ssid() {
+                Some(ssid) if !ssid.to_ascii_uppercase().starts_with("YDXJ") => {
+                    format!(" (현재 연결된 Wi-Fi: '{ssid}' → 먼저 YDXJ_ Wi-Fi에 연결하세요)")
+                }
+                None => " (현재 연결된 Wi-Fi가 없습니다)".to_string(),
+                _ => String::new(),
+            };
+            let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}{cur_hint}")));
+            None
+        }
     }
 }
 
@@ -2806,6 +3501,153 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvent>) {
         loop {
             match cmd_rx.recv_timeout(Duration::from_millis(250)) {
                 Ok(cmd) => match cmd {
+                    WorkerCmd::ScanWifi => {
+                        let cur = current_wifi_ssid();
+                        match scan_wifi_networks() {
+                            Ok(networks) => {
+                                let _ = evt_tx.send(WorkerEvent::WifiScanned {
+                                    current_ssid: cur,
+                                    networks,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::WifiScanned {
+                                    current_ssid: cur,
+                                    networks: Vec::new(),
+                                });
+                                let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
+                            }
+                        }
+                    }
+                    WorkerCmd::AutoConnectYiWifi {
+                        password,
+                        host,
+                        auto_sync_clock,
+                    } => {
+                        if let Some(old) = client.take() {
+                            old.disconnect();
+                        }
+                        let cur = current_wifi_ssid();
+                        if let Some(ref ssid) = cur {
+                            if ssid.to_ascii_uppercase().starts_with("YDXJ") {
+                                // 이미 YDXJ_에 연결되어 있으면 바로 카메라 접속
+                                if let Some((c, tl_on)) =
+                                    establish_camera_session(&host, auto_sync_clock, 4, &evt_tx)
+                                {
+                                    tl_photo_running = tl_on;
+                                    last_heartbeat = Instant::now();
+                                    client = Some(c);
+                                }
+                                continue;
+                            } else {
+                                let _ = evt_tx.send(WorkerEvent::PreviousWifiSaved(ssid.clone()));
+                            }
+                        }
+
+                        match scan_wifi_networks() {
+                            Ok(networks) => {
+                                let yi_ssid = networks
+                                    .iter()
+                                    .find(|n| n.is_yi_camera())
+                                    .map(|n| n.ssid.clone());
+                                let _ = evt_tx.send(WorkerEvent::WifiScanned {
+                                    current_ssid: cur,
+                                    networks,
+                                });
+                                let Some(target_ssid) = yi_ssid else {
+                                    let _ = evt_tx.send(WorkerEvent::Error(
+                                        "YDXJ_ 카메라 Wi-Fi를 찾지 못했습니다. 카메라 측면 Wi-Fi 버튼을 눌러 파란 LED가 깜빡이는지 확인하세요.".to_string(),
+                                    ));
+                                    continue;
+                                };
+
+                                let _ = evt_tx.send(WorkerEvent::WifiStatus {
+                                    current_ssid: current_wifi_ssid(),
+                                    message: format!("{target_ssid} Wi-Fi에 연결하는 중..."),
+                                });
+                                match connect_wifi_network(&target_ssid, &password) {
+                                    Ok(()) => {
+                                        let _ = evt_tx.send(WorkerEvent::WifiStatus {
+                                            current_ssid: Some(target_ssid.clone()),
+                                            message: format!(
+                                                "{target_ssid} 연결됨. 카메라 IP 할당 대기 및 세션 연결 중..."
+                                            ),
+                                        });
+                                        thread::sleep(Duration::from_millis(1200));
+                                        if let Some((c, tl_on)) = establish_camera_session(
+                                            &host,
+                                            auto_sync_clock,
+                                            8,
+                                            &evt_tx,
+                                        ) {
+                                            tl_photo_running = tl_on;
+                                            last_heartbeat = Instant::now();
+                                            client = Some(c);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
+                            }
+                        }
+                    }
+                    WorkerCmd::ConnectWifiAndCamera {
+                        ssid,
+                        password,
+                        host,
+                        auto_sync_clock,
+                    } => {
+                        if let Some(old) = client.take() {
+                            old.disconnect();
+                        }
+                        if let Some(prev) = current_wifi_ssid() {
+                            if !prev.to_ascii_uppercase().starts_with("YDXJ") {
+                                let _ = evt_tx.send(WorkerEvent::PreviousWifiSaved(prev));
+                            }
+                        }
+                        match connect_wifi_network(&ssid, &password) {
+                            Ok(()) => {
+                                let _ = evt_tx.send(WorkerEvent::WifiStatus {
+                                    current_ssid: Some(ssid.clone()),
+                                    message: format!("{ssid} 연결됨. 카메라 세션 연결 중..."),
+                                });
+                                thread::sleep(Duration::from_millis(1200));
+                                if let Some((c, tl_on)) =
+                                    establish_camera_session(&host, auto_sync_clock, 8, &evt_tx)
+                                {
+                                    tl_photo_running = tl_on;
+                                    last_heartbeat = Instant::now();
+                                    client = Some(c);
+                                }
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
+                            }
+                        }
+                    }
+                    WorkerCmd::RestorePreviousWifi(prev_ssid) => {
+                        if let Some(old) = client.take() {
+                            old.disconnect();
+                        }
+                        match reconnect_saved_wifi(&prev_ssid) {
+                            Ok(()) => {
+                                let _ = evt_tx.send(WorkerEvent::WifiStatus {
+                                    current_ssid: Some(prev_ssid.clone()),
+                                    message: format!("이전 Wi-Fi({prev_ssid})로 복귀했습니다."),
+                                });
+                                let _ = evt_tx.send(WorkerEvent::Info(format!(
+                                    "이전 Wi-Fi({prev_ssid})로 복귀했습니다."
+                                )));
+                            }
+                            Err(e) => {
+                                let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
+                            }
+                        }
+                    }
                     WorkerCmd::Connect {
                         host,
                         auto_sync_clock,
@@ -2816,54 +3658,12 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvent>) {
                         photo_deadline = None;
                         video_save_deadline = None;
                         tl_photo_running = false;
-                        match YiClient::connect(&host, DEFAULT_PORT) {
-                            Ok(mut c) => {
-                                let clock_note = if auto_sync_clock {
-                                    match c.sync_clock_now() {
-                                        Ok(t) => format!(" (시간 동기화: {t})"),
-                                        Err(_) => String::new(),
-                                    }
-                                } else {
-                                    String::new()
-                                };
-                                let settings = c.get_all_settings().unwrap_or_default();
-                                let tl_video_options = c.fetch_timelapse_video_options();
-                                let tl_photo_options = c.fetch_timelapse_photo_options();
-                                let battery = c.get_battery().ok();
-                                let sd_space = c.get_sd_space().ok();
-                                let is_recording =
-                                    settings.get("app_status").map(String::as_str) == Some("record");
-                                let is_tl_photo = settings
-                                    .get("precise_cont_capturing")
-                                    .map(String::as_str)
-                                    == Some("on");
-                                tl_photo_running = is_tl_photo;
-                                let record_secs = if is_recording {
-                                    c.get_record_time_seconds().unwrap_or(0)
-                                } else {
-                                    0
-                                };
-                                let vf_started = c.start_live_view().is_ok();
-                                let host_str = c.host().to_string();
-                                last_heartbeat = Instant::now();
-                                client = Some(c);
-                                let _ = evt_tx.send(WorkerEvent::Connected {
-                                    host: host_str,
-                                    settings,
-                                    tl_video_options,
-                                    tl_photo_options,
-                                    battery,
-                                    sd_space,
-                                    is_recording,
-                                    is_tl_photo,
-                                    record_secs,
-                                    vf_started,
-                                    message: format!("카메라 연결 완료{clock_note}"),
-                                });
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
-                            }
+                        if let Some((c, tl_on)) =
+                            establish_camera_session(&host, auto_sync_clock, 3, &evt_tx)
+                        {
+                            tl_photo_running = tl_on;
+                            last_heartbeat = Instant::now();
+                            client = Some(c);
                         }
                     }
                     WorkerCmd::Disconnect => {
@@ -3522,7 +4322,7 @@ for name, fb in fallbacks.items():
 app_toml = (
     '[package]\n'
     'name = "yi-cam-rs"\n'
-    'version = "1.2.0"\n'
+    'version = "1.3.0"\n'
     'edition = "2021"\n\n'
     '[dependencies]\n' + "\n".join(dep_lines) + "\n"
 )
@@ -3549,7 +4349,7 @@ else
 cat <<'__YI_EOF__' > "$APP_DIR/Cargo.toml"
 [package]
 name = "yi-cam-rs"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2021"
 
 [dependencies]

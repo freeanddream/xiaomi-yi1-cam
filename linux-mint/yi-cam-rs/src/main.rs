@@ -1,6 +1,7 @@
 mod app;
 mod labels;
 mod live_view;
+mod wifi;
 mod yi_protocol;
 
 use app::YiCamApp;

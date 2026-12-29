@@ -2,7 +2,8 @@
 
 공식 앱 지원이 종료된 **샤오미 Yi 액션캠 1세대(Ambarella A7LS)**를 계정·서버 없이 로컬 Wi-Fi(`192.168.42.1`)로 직접 제어하는 오픈소스 앱입니다.
 
-### 주요 기능 (v1.2.0)
+### 주요 기능 (Linux Mint v1.3.0 / Android v1.2.0)
+* **PC 제어기 내장 Wi-Fi 자동 검색·연결 (v1.3.0)**: Linux Mint(`nmcli`) · macOS(`networksetup`)에서 앱 안에서 바로 `YDXJ_` 카메라 Wi-Fi를 찾고 원클릭 연결·재시도·이전 Wi-Fi 복귀 지원
 * **실시간 라이브뷰**: `rtsp://192.168.42.1/live` (UDP ↔ TCP 자동 복구)
 * **백그라운드 실행 유지**: Android `connectedDevice` 포그라운드 서비스 + WakeLock/WifiLock / Linux Mint 독립 워커 스레드
 * **안정적인 촬영 중지**: 녹화(`514`) 및 타임랩스 사진(`770` + `514` 폴백) 중지 최우선 처리 및 상태 자동 복구
@@ -24,7 +25,7 @@
 
 ---
 
-## Linux Mint (iMac · 맥북에어) 설치 / 업데이트
+## Linux Mint (iMac · 맥북에어) 설치 / 업데이트 (v1.3.0)
 
 터미널에서 아래 명령어를 실행합니다 (`Ctrl+Shift+V` 또는 우클릭 붙여넣기):
 
@@ -32,4 +33,6 @@
 rm -rf /tmp/yi1 && git clone --depth=1 https://github.com/freeanddream/xiaomi-yi1-cam.git /tmp/yi1 && bash /tmp/yi1/install.sh
 ```
 
-> 내장 라이브뷰에는 `ffmpeg`가 필요합니다: `sudo apt install -y ffmpeg`
+> * 내장 라이브뷰에는 `ffmpeg`가 필요합니다: `sudo apt install -y ffmpeg`
+> * **참고**: 샤오미 Yi 1세대는 한 번에 **1대의 기기**만 제어 연결을 허용합니다. 스마트폰 앱이 백그라운드에서 연결 중이라면 스마트폰에서 먼저 **[연결 해제]**한 뒤 PC에서 연결해 주세요.
+

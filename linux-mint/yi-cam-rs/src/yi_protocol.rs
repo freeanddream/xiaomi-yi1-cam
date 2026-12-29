@@ -143,8 +143,12 @@ impl YiClient {
             .next()
             .ok_or_else(|| anyhow!("유효한 IP 주소를 찾지 못했습니다: {addr_str}"))?;
 
-        let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))
-            .with_context(|| format!("카메라({addr_str})에 연결할 수 없습니다. YDXJ_ Wi-Fi 연결을 확인하세요."))?;
+        let stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(4))
+            .with_context(|| {
+                format!(
+                    "카메라({addr_str})에 연결할 수 없습니다. YDXJ_ Wi-Fi 연결 상태와 다른 기기(스마트폰 앱) 연결 해제 여부를 확인하세요."
+                )
+            })?;
         stream.set_nodelay(true).ok();
         stream.set_read_timeout(Some(Duration::from_secs(8))).ok();
         stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
@@ -160,6 +164,9 @@ impl YiClient {
         let (resp, _) = client.raw_request(&json!({ "msg_id": 257, "token": 0 }), 257)?;
         let rval = resp.get("rval").and_then(Value::as_i64).unwrap_or(-1);
         if rval != 0 {
+            if rval == -21 || rval == -3 {
+                bail!("다른 기기(스마트폰 앱 등)가 이미 카메라에 연결되어 있습니다. 스마트폰 앱에서 [연결 해제]를 누른 뒤 다시 시도하세요. (코드: {rval})");
+            }
             bail!("{}", error_message_ko(rval));
         }
         let token = resp.get("param").and_then(Value::as_i64).unwrap_or(0);
@@ -168,6 +175,28 @@ impl YiClient {
         }
         client.token = token;
         Ok(client)
+    }
+
+    /// Wi-Fi 전환 직후 DHCP 할당 지연을 고려해 최대 max_attempts회 재시도한다.
+    pub fn connect_with_retry(host: &str, port: u16, max_attempts: usize) -> Result<Self> {
+        let mut last_err = None;
+        for attempt in 0..max_attempts.max(1) {
+            match Self::connect(host, port) {
+                Ok(c) => return Ok(c),
+                Err(e) => {
+                    let msg = format!("{e:#}");
+                    // 다른 기기 점유(-21/-3) 오류는 즉시 안내
+                    if msg.contains("이미 카메라에 연결") {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    if attempt + 1 < max_attempts {
+                        std::thread::sleep(Duration::from_millis(900));
+                    }
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("카메라 연결에 실패했습니다.")))
     }
 
     pub fn host(&self) -> &str {
