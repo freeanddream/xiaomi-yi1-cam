@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if ! command -v cargo >/dev/null 2>&1; then
+    echo "오류: Rust(cargo)가 설치되어 있지 않습니다."
+    echo "먼저 Rust를 설치해 주세요: curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh"
+    exit 1
+fi
+
 WS="$HOME/apps-workspace"
 mkdir -p "$HOME/.local/bin"
 
@@ -14,41 +20,6 @@ else
     echo "[1/4] ~/apps-workspace 없음 -> 독립 앱으로 설치합니다: $APP_DIR"
 fi
 mkdir -p "$APP_DIR/src"
-
-if [ "$MODE" = "workspace" ]; then
-cat <<'__YI_EOF__' > "$APP_DIR/Cargo.toml"
-[package]
-name = "yi-cam-rs"
-version = "1.1.0"
-edition = "2021"
-
-[dependencies]
-prefree-common = { workspace = true }
-eframe = { workspace = true }
-serde = { workspace = true }
-serde_json = { workspace = true }
-anyhow = { workspace = true }
-dirs = { workspace = true }
-natord = { workspace = true }
-rfd = { workspace = true }
-__YI_EOF__
-else
-cat <<'__YI_EOF__' > "$APP_DIR/Cargo.toml"
-[package]
-name = "yi-cam-rs"
-version = "1.1.0"
-edition = "2021"
-
-[dependencies]
-eframe = "0.29"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-anyhow = "1"
-dirs = "5"
-natord = "1"
-rfd = "0.15"
-__YI_EOF__
-fi
 
 cat <<'__YI_EOF__' > "$APP_DIR/src/main.rs"
 mod app;
@@ -2949,7 +2920,87 @@ fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvent>) {
 }
 __YI_EOF__
 
-if [ "$MODE" = "standalone" ]; then
+if [ "$MODE" = "workspace" ]; then
+python3 - "$WS/Cargo.toml" "$APP_DIR/Cargo.toml" "$APP_DIR/src/main.rs" <<'PYEOF'
+import sys, re
+from pathlib import Path
+
+ws_toml_path = Path(sys.argv[1])
+app_toml_path = Path(sys.argv[2])
+main_rs_path = Path(sys.argv[3])
+
+ws_text = ws_toml_path.read_text(encoding="utf-8")
+
+# [workspace.dependencies]에 실제 등록된 크레이트만 { workspace = true }로 연결하고
+# 누락된 항목은 안전한 버전을 직접 지정해 컴파일 오류를 방지한다.
+fallbacks = {
+    "prefree-common": '{ path = "../../crates/prefree-common" }',
+    "eframe": '"0.29"',
+    "serde": '{ version = "1", features = ["derive"] }',
+    "serde_json": '"1"',
+    "anyhow": '"1"',
+    "dirs": '"5"',
+    "natord": '"1"',
+    "rfd": '"0.15"',
+}
+
+ws_deps_section = ""
+m_deps = re.search(r'\[workspace\.dependencies\](.*?)(\n\[|\Z)', ws_text, re.S)
+if m_deps:
+    ws_deps_section = m_deps.group(1)
+
+dep_lines = []
+for name, fb in fallbacks.items():
+    if re.search(rf'(?m)^\s*{re.escape(name)}\s*=', ws_deps_section):
+        dep_lines.append(f"{name} = {{ workspace = true }}")
+    else:
+        dep_lines.append(f"{name} = {fb}")
+
+app_toml = (
+    '[package]\n'
+    'name = "yi-cam-rs"\n'
+    'version = "1.1.0"\n'
+    'edition = "2021"\n\n'
+    '[dependencies]\n' + "\n".join(dep_lines) + "\n"
+)
+app_toml_path.write_text(app_toml, encoding="utf-8")
+
+# eframe 0.27 호환 자동 조정
+m_eframe = re.search(r'(?m)^\s*eframe\s*=\s*.*?"(\d+)\.(\d+)', ws_deps_section)
+if m_eframe and (int(m_eframe.group(1)), int(m_eframe.group(2))) <= (0, 27):
+    m_txt = main_rs_path.read_text(encoding="utf-8")
+    m_txt = m_txt.replace("Box::new(|cc| Ok(Box::new(YiCamApp::new(cc))))", "Box::new(|cc| Box::new(YiCamApp::new(cc)))")
+    main_rs_path.write_text(m_txt, encoding="utf-8")
+
+# workspace members에 apps/yi-cam-rs 등록
+if '"apps/*"' in ws_text or '"apps/yi-cam-rs"' in ws_text:
+    print("워크스페이스 멤버 설정이 이미 준비되어 있습니다.")
+else:
+    m = re.search(r'(members\s*=\s*\[)([^\]]*)(\])', ws_text, re.S)
+    if m:
+        body = m.group(2).rstrip()
+        sep = "" if body.endswith(",") or not body.strip() else ","
+        new_text = ws_text[:m.start(2)] + body + sep + '\n    "apps/yi-cam-rs",\n' + ws_text[m.end(2):]
+        ws_toml_path.write_text(new_text, encoding="utf-8")
+        print("Cargo.toml members에 apps/yi-cam-rs를 추가했습니다.")
+PYEOF
+else
+cat <<'__YI_EOF__' > "$APP_DIR/Cargo.toml"
+[package]
+name = "yi-cam-rs"
+version = "1.1.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+dirs = "5"
+natord = "1"
+rfd = "0.15"
+__YI_EOF__
+
 cat <<'__YI_EOF__' > "$APP_DIR/src/fonts.rs"
 use eframe::egui;
 
@@ -2997,24 +3048,6 @@ a.write_text(
     ),
     encoding="utf-8",
 )
-PYEOF
-else
-python3 - "$WS/Cargo.toml" <<'PYEOF'
-import sys, re
-from pathlib import Path
-
-p = Path(sys.argv[1])
-text = p.read_text(encoding="utf-8")
-if '"apps/*"' in text or '"apps/yi-cam-rs"' in text:
-    print("워크스페이스 멤버 설정이 이미 준비되어 있습니다.")
-else:
-    m = re.search(r'(members\s*=\s*\[)([^\]]*)(\])', text, re.S)
-    if m:
-        body = m.group(2).rstrip()
-        sep = "" if body.endswith(",") or not body.strip() else ","
-        new_text = text[:m.start(2)] + body + sep + '\n    "apps/yi-cam-rs",\n' + text[m.end(2):]
-        p.write_text(new_text, encoding="utf-8")
-        print("Cargo.toml members에 apps/yi-cam-rs를 추가했습니다.")
 PYEOF
 fi
 
