@@ -51,10 +51,92 @@ impl ShootMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureCategory {
+    Photo,
+    Video,
+    TimelapsePhoto,
+    TimelapseVideo,
+    Burst,
+}
+
+impl CaptureCategory {
+    pub fn folder_name(self) -> &'static str {
+        match self {
+            CaptureCategory::Photo => "사진",
+            CaptureCategory::Video => "동영상",
+            CaptureCategory::TimelapsePhoto => "타임랩스_사진",
+            CaptureCategory::TimelapseVideo => "타임랩스_동영상",
+            CaptureCategory::Burst => "연사",
+        }
+    }
+
+    pub fn label_ko(self) -> &'static str {
+        match self {
+            CaptureCategory::Photo => "사진",
+            CaptureCategory::Video => "동영상",
+            CaptureCategory::TimelapsePhoto => "타임랩스 사진",
+            CaptureCategory::TimelapseVideo => "타임랩스 영상",
+            CaptureCategory::Burst => "연사",
+        }
+    }
+
+    pub fn infer(file_name: &str, is_video: bool, override_cat: Option<CaptureCategory>) -> Self {
+        if let Some(cat) = override_cat {
+            return cat;
+        }
+        let upper = file_name.to_ascii_uppercase();
+        if is_video {
+            if upper.starts_with("YITL") || upper.contains("TL") {
+                CaptureCategory::TimelapseVideo
+            } else {
+                CaptureCategory::Video
+            }
+        } else if upper.starts_with('C') || upper.starts_with("YIAC") || upper.contains("TL") {
+            CaptureCategory::TimelapsePhoto
+        } else if upper.starts_with('B') || upper.starts_with("YIBR") {
+            CaptureCategory::Burst
+        } else {
+            CaptureCategory::Photo
+        }
+    }
+}
+
+pub fn extract_date_folder(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.len() < 10 {
+        return None;
+    }
+    for i in 0..=bytes.len() - 10 {
+        let s = &bytes[i..i + 10];
+        let is_sep = |b: u8| b == b'-' || b == b'/' || b == b'_';
+        if s[0].is_ascii_digit()
+            && s[1].is_ascii_digit()
+            && s[2].is_ascii_digit()
+            && s[3].is_ascii_digit()
+            && is_sep(s[4])
+            && s[5].is_ascii_digit()
+            && s[6].is_ascii_digit()
+            && is_sep(s[7])
+            && s[8].is_ascii_digit()
+            && s[9].is_ascii_digit()
+        {
+            return Some(format!(
+                "{}-{}-{}",
+                std::str::from_utf8(&s[0..4]).ok()?,
+                std::str::from_utf8(&s[5..7]).ok()?,
+                std::str::from_utf8(&s[8..10]).ok()?,
+            ));
+        }
+    }
+    None
+}
+
 pub const EDITABLE_KEYS_ORDER: &[&str] = &[
     "video_resolution",
     "video_quality",
     "video_standard",
+    "rec_mode",
     "timelapse_video",
     "loop_record",
     "video_stamp",
@@ -121,10 +203,11 @@ pub fn label_for_key(key: &str) -> &str {
         "video_resolution" => "동영상 해상도",
         "video_quality" => "동영상 화질",
         "video_standard" => "영상 표준 (NTSC/PAL)",
+        "rec_mode" | "record_mode" => "녹화 방식",
         "video_stamp" => "동영상 날짜 표시",
         "video_rotate" => "화면 180° 회전",
         "timelapse_video" => "타임랩스 영상 간격",
-        "loop_record" => "루프 녹화 (블랙박스)",
+        "loop_record" | "loop_rec" => "루프 녹화 (블랙박스)",
         "auto_low_light" => "저조도 자동 보정",
         "photo_size" => "사진 해상도",
         "photo_quality" => "사진 화질",
@@ -175,7 +258,9 @@ pub fn label_for_value(value: &str) -> &str {
         "high" => "크게",
         "low" => "작게",
         "mute" => "무음",
-        "record" => "동영상 모드",
+        "record" => "일반 동영상",
+        "record_timelapse" => "타임랩스 동영상",
+        "record_loop" => "루프 녹화",
         "capture" => "사진 모드",
         "precise quality" => "일반 사진",
         "precise self quality" => "타이머 사진",
@@ -186,6 +271,13 @@ pub fn label_for_value(value: &str) -> &str {
         "3 minutes" => "3분",
         "5 minutes" => "5분",
         "10 minutes" => "10분",
+        "0.5" => "0.5초",
+        "1" => "1초",
+        "2" => "2초",
+        "5" => "5초",
+        "10" => "10초",
+        "30" => "30초",
+        "60" => "60초",
         other => other,
     }
 }

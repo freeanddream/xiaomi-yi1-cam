@@ -4,11 +4,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use crate::labels::error_message_ko;
+use crate::labels::{error_message_ko, extract_date_folder, CaptureCategory};
 
 pub const DEFAULT_HOST: &str = "192.168.42.1";
 pub const DEFAULT_PORT: u16 = 7878;
@@ -33,6 +33,7 @@ pub enum MediaKind {
 
 #[derive(Debug, Clone)]
 pub struct MediaItem {
+    #[allow(dead_code)]
     pub folder: String,
     pub name: String,
     pub remote_path: String,
@@ -40,6 +41,21 @@ pub struct MediaItem {
     pub size_bytes: u64,
     pub date_time: String,
     pub kind: MediaKind,
+    pub category: CaptureCategory,
+}
+
+impl MediaItem {
+    pub fn date_folder(&self) -> String {
+        extract_date_folder(&self.date_time).unwrap_or_else(local_date_string)
+    }
+
+    /// <base_dir>/<촬영유형>/<YYYY-MM-DD>/<파일명> 경로 생성.
+    pub fn organized_dest_path(&self, base_dir: &Path) -> PathBuf {
+        base_dir
+            .join(self.category.folder_name())
+            .join(self.date_folder())
+            .join(&self.name)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -474,6 +490,7 @@ impl YiClient {
                     continue;
                 };
                 let (size_bytes, date_time) = parse_meta(&meta);
+                let category = CaptureCategory::infer(&name, kind == MediaKind::Video, None);
                 items.push(MediaItem {
                     remote_path: format!("/tmp/fuse_d/DCIM/{folder}/{name}"),
                     http_path: format!("/DCIM/{folder}/{name}"),
@@ -482,6 +499,7 @@ impl YiClient {
                     size_bytes,
                     date_time,
                     kind,
+                    category,
                 });
             }
         }
@@ -492,6 +510,74 @@ impl YiClient {
                 .then_with(|| natord::compare(&b.name, &a.name))
         });
         Ok(items)
+    }
+
+    pub fn configure_rec_mode_if_supported(&mut self, timelapse: bool) {
+        for key in ["rec_mode", "record_mode"] {
+            if let Ok(info) = self.get_setting_options(key) {
+                if info.permission != "settable" || info.options.is_empty() {
+                    continue;
+                }
+                let chosen = if timelapse {
+                    info.options
+                        .iter()
+                        .find(|o| o.to_ascii_lowercase().contains("timelapse"))
+                        .cloned()
+                } else {
+                    info.options
+                        .iter()
+                        .find(|o| o.eq_ignore_ascii_case("record"))
+                        .or_else(|| {
+                            info.options.iter().find(|o| {
+                                let lo = o.to_ascii_lowercase();
+                                !lo.contains("timelapse") && !lo.contains("loop")
+                            })
+                        })
+                        .cloned()
+                };
+                if let Some(val) = chosen {
+                    let _ = self.set_setting(key, &val);
+                }
+            }
+        }
+    }
+
+    pub fn fetch_timelapse_video_options(&mut self) -> Vec<String> {
+        let from_cam: Vec<String> = self
+            .get_setting_options("timelapse_video")
+            .map(|o| o.options)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !s.trim().is_empty() && !s.eq_ignore_ascii_case("off"))
+            .collect();
+        if from_cam.is_empty() {
+            ["0.5", "1", "2", "5", "10", "30", "60"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect()
+        } else {
+            from_cam
+        }
+    }
+
+    pub fn fetch_timelapse_photo_options(&mut self) -> Vec<String> {
+        let from_cam: Vec<String> = self
+            .get_setting_options("precise_cont_time")
+            .map(|o| o.options)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| !s.trim().is_empty())
+            .collect();
+        if from_cam.is_empty() {
+            [
+                "0.5 sec", "1.0 sec", "2.0 sec", "5.0 sec", "10.0 sec", "30.0 sec", "60.0 sec",
+            ]
+            .iter()
+            .map(|s| s.to_string())
+            .collect()
+        } else {
+            from_cam
+        }
     }
 }
 
@@ -533,6 +619,13 @@ pub fn local_clock_string() -> String {
         }
     }
     "2026-01-01 00:00:00".to_string()
+}
+
+pub fn local_date_string() -> String {
+    local_clock_string()
+        .get(0..10)
+        .unwrap_or("2026-01-01")
+        .to_string()
 }
 
 /// 의존성 없는 순수 HTTP/1.1 GET (HTML 디렉터리 폴백용).
@@ -601,6 +694,7 @@ pub fn list_media_via_http(host: &str, http_port: u16) -> Result<Vec<MediaItem>>
             } else {
                 continue;
             };
+            let category = CaptureCategory::infer(&name, kind == MediaKind::Video, None);
             items.push(MediaItem {
                 remote_path: format!("/tmp/fuse_d/DCIM/{folder}/{name}"),
                 http_path: format!("/DCIM/{folder}/{name}"),
@@ -609,6 +703,7 @@ pub fn list_media_via_http(host: &str, http_port: u16) -> Result<Vec<MediaItem>>
                 size_bytes: 0,
                 date_time: String::new(),
                 kind,
+                category,
             });
         }
     }
@@ -859,5 +954,24 @@ mod tests {
         assert!((last_progress - 1.0).abs() < f32::EPSILON);
         let _ = std::fs::remove_file(&tmp_file);
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn organized_dest_path_groups_by_type_and_date() {
+        let item = MediaItem {
+            folder: "100MEDIA".to_string(),
+            name: "YDXJ0009.mp4".to_string(),
+            remote_path: "/tmp/fuse_d/DCIM/100MEDIA/YDXJ0009.mp4".to_string(),
+            http_path: "/DCIM/100MEDIA/YDXJ0009.mp4".to_string(),
+            size_bytes: 1000,
+            date_time: "2026-12-29 14:40:00".to_string(),
+            kind: MediaKind::Video,
+            category: CaptureCategory::TimelapseVideo,
+        };
+        let p = item.organized_dest_path(Path::new("/home/prefree/YiCam"));
+        assert_eq!(
+            p,
+            PathBuf::from("/home/prefree/YiCam/타임랩스_동영상/2026-12-29/YDXJ0009.mp4")
+        );
     }
 }

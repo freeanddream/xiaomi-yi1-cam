@@ -200,7 +200,7 @@ class YiWifiBinder(private val context: Context) {
     }
 
     /**
-     * 카메라의 사진/동영상을 기기 갤러리(DCIM/YiCam)로 다운로드한다.
+     * 카메라의 사진/동영상을 유형별·날짜별 폴더(DCIM/YiCam/<유형>/<YYYY-MM-DD>/)로 저장한다.
      */
     suspend fun downloadToGallery(
         media: YiMediaFile,
@@ -216,6 +216,12 @@ class YiWifiBinder(private val context: Context) {
             val total = body.contentLength().takeIf { it > 0L } ?: media.sizeBytes
             val mimeType = if (media.type == MediaType.PHOTO) "image/jpeg" else "video/mp4"
 
+            val typeFolder = media.category.folderName
+            val dateFolder = YiMediaFile.extractDateFolder(media.dateTime)
+                ?: parseHttpDateFolder(resp.header("Last-Modified"))
+                ?: media.dateFolder()
+            val relativeDir = "${Environment.DIRECTORY_DCIM}/YiCam/$typeFolder/$dateFolder"
+
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val collection = if (media.type == MediaType.PHOTO) {
                     MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -225,7 +231,7 @@ class YiWifiBinder(private val context: Context) {
                 val values = ContentValues().apply {
                     put(MediaStore.MediaColumns.DISPLAY_NAME, media.name)
                     put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DCIM}/YiCam")
+                    put(MediaStore.MediaColumns.RELATIVE_PATH, relativeDir)
                     put(MediaStore.MediaColumns.IS_PENDING, 1)
                 }
                 val uri = context.contentResolver.insert(collection, values)
@@ -242,12 +248,12 @@ class YiWifiBinder(private val context: Context) {
                     context.contentResolver.delete(uri, null, null)
                     throw e
                 }
-                "DCIM/YiCam/${media.name}"
+                "$relativeDir/${media.name}"
             } else {
                 @Suppress("DEPRECATION")
                 val dir = File(
                     Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM),
-                    "YiCam"
+                    "YiCam/$typeFolder/$dateFolder"
                 )
                 dir.mkdirs()
                 val outFile = File(dir, media.name)
@@ -257,6 +263,17 @@ class YiWifiBinder(private val context: Context) {
                 outFile.absolutePath
             }
         }
+    }
+
+    private fun parseHttpDateFolder(lastModified: String?): String? {
+        if (lastModified.isNullOrBlank()) return null
+        return runCatching {
+            val zdt = java.time.ZonedDateTime.parse(
+                lastModified.trim(),
+                java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
+            )
+            zdt.toLocalDate().format(java.time.format.DateTimeFormatter.ISO_LOCAL_DATE)
+        }.getOrNull()
     }
 
     private fun copyWithProgress(

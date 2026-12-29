@@ -454,9 +454,60 @@ private fun ControlTab(state: YiUiState, viewModel: YiCameraViewModel) {
             }
         }
 
+        // 타임랩스 영상 / 사진 모드일 때 촬영 간격 바로 설정 칩 표시
+        if (mode == YiShootMode.TIMELAPSE_VIDEO) {
+            val currentInterval = state.settings["timelapse_video"].orEmpty()
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "타임랩스 영상 간격: ${YiSettingLabels.labelForValue(currentInterval.ifBlank { "-" })}",
+                    color = YiGreen,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    state.timelapseVideoOptions.forEach { opt ->
+                        FilterChip(
+                            selected = opt == currentInterval,
+                            onClick = { viewModel.setTimelapseVideoInterval(opt) },
+                            enabled = !state.isBusy && !state.isCaptureOrSaving,
+                            label = { Text(YiSettingLabels.labelForValue(opt)) }
+                        )
+                    }
+                }
+            }
+        } else if (mode == YiShootMode.TIMELAPSE_PHOTO) {
+            val currentInterval = state.settings["precise_cont_time"].orEmpty()
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "타임랩스 사진 간격: ${YiSettingLabels.labelForValue(currentInterval.ifBlank { "-" })}",
+                    color = YiGreen,
+                    style = MaterialTheme.typography.labelMedium
+                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    state.timelapsePhotoOptions.forEach { opt ->
+                        FilterChip(
+                            selected = opt == currentInterval,
+                            onClick = { viewModel.setTimelapsePhotoInterval(opt) },
+                            enabled = !state.isBusy && !state.isCaptureOrSaving,
+                            label = { Text(YiSettingLabels.labelForValue(opt)) }
+                        )
+                    }
+                }
+            }
+        }
+
         Spacer(Modifier.weight(1f))
 
-        // 셔터 / 녹화 대형 버튼
+        // 셔터 / 녹화 대형 버튼 (촬영 중일 때 중지 버튼은 savingNow에 의해 잠기지 않음)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -464,7 +515,7 @@ private fun ControlTab(state: YiUiState, viewModel: YiCameraViewModel) {
             contentAlignment = Alignment.Center
         ) {
             val activeStop = state.isRecording || state.isTimelapsePhotoRunning
-            val savingNow = state.isPhotoCapturing || state.isSavingMedia
+            val savingNow = !activeStop && (state.isPhotoCapturing || state.isSavingMedia)
             Box(
                 modifier = Modifier
                     .size(84.dp)
@@ -577,17 +628,34 @@ private fun GalleryTab(state: YiUiState, viewModel: YiCameraViewModel) {
                 FilterChip(selected = filter == 1, onClick = { filter = 1 }, label = { Text("사진") })
                 FilterChip(selected = filter == 2, onClick = { filter = 2 }, label = { Text("동영상") })
             }
-            IconButton(
-                onClick = { viewModel.refreshGallery() },
-                enabled = !state.isLoadingMedia && !state.isCaptureOrSaving
-            ) {
-                Icon(
-                    Icons.Default.Refresh,
-                    contentDescription = "새로고침",
-                    tint = if (state.isCaptureOrSaving) Color(0xFF546E7A) else YiGreen
-                )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (filtered.isNotEmpty() && state.downloadProgress.isEmpty()) {
+                    TextButton(
+                        onClick = { viewModel.downloadMultipleMedia(filtered) },
+                        enabled = !state.isCaptureOrSaving && !state.isLoadingMedia
+                    ) {
+                        Text("모두 저장", color = YiGreen, fontWeight = FontWeight.Bold)
+                    }
+                }
+                IconButton(
+                    onClick = { viewModel.refreshGallery() },
+                    enabled = !state.isLoadingMedia && !state.isCaptureOrSaving
+                ) {
+                    Icon(
+                        Icons.Default.Refresh,
+                        contentDescription = "새로고침",
+                        tint = if (state.isCaptureOrSaving) Color(0xFF546E7A) else YiGreen
+                    )
+                }
             }
         }
+
+        Text(
+            text = "저장 위치: DCIM/YiCam/<촬영유형>/<날짜>/ 폴더로 자동 정리",
+            color = Color(0xFF90A4AE),
+            style = MaterialTheme.typography.labelSmall,
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 2.dp)
+        )
 
         if (state.isLoadingMedia) {
             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -626,14 +694,14 @@ private fun GalleryTab(state: YiUiState, viewModel: YiCameraViewModel) {
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = media.name,
+                                        text = "[${media.category.labelKo}] ${media.name}",
                                         color = Color.White,
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
                                     val metaText = buildString {
-                                        append(media.folder)
+                                        append("${media.category.folderName}/${media.dateFolder()}")
                                         if (media.sizeBytes > 0L) {
                                             append(" · ")
                                             append(YiSettingLabels.formatBytes(media.sizeBytes))

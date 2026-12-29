@@ -174,4 +174,18 @@ class YiProtocolClientTest {
             serverThread.join(2000)
         }
     }
+
+    @Test
+    fun captureCategory_andDateFolder_classification() {
+        assertEquals(CaptureCategory.PHOTO, CaptureCategory.infer("YDXJ0001.jpg", MediaType.PHOTO))
+        assertEquals(CaptureCategory.TIMELAPSE_PHOTO, CaptureCategory.infer("YIAC0002.jpg", MediaType.PHOTO))
+        assertEquals(CaptureCategory.BURST, CaptureCategory.infer("YIBR0003.jpg", MediaType.PHOTO))
+        assertEquals(CaptureCategory.VIDEO, CaptureCategory.infer("YDXJ0004.mp4", MediaType.VIDEO))
+        assertEquals(
+            CaptureCategory.TIMELAPSE_VIDEO,
+            CaptureCategory.infer("YDXJ0005.mp4", MediaType.VIDEO, CaptureCategory.TIMELAPSE_VIDEO)
+        )
+        assertEquals("2026-12-29", YiMediaFile.extractDateFolder("2026-12-29 14:30:00"))
+        assertEquals("2026-12-29", YiMediaFile.extractDateFolder("2026/12/29 09:00:00"))
+    }
 }

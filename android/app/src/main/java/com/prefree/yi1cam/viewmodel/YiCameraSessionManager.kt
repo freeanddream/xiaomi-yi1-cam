@@ -3,6 +3,7 @@ package com.prefree.yi1cam.viewmodel
 import android.content.Context
 import android.os.Build
 import com.prefree.yi1cam.network.YiWifiBinder
+import com.prefree.yi1cam.protocol.CaptureCategory
 import com.prefree.yi1cam.protocol.YiBattery
 import com.prefree.yi1cam.protocol.YiMediaFile
 import com.prefree.yi1cam.protocol.YiProtocolClient
@@ -22,6 +23,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
 
 enum class ConnectionStatus {
     DISCONNECTED,
@@ -37,6 +39,8 @@ data class YiUiState(
     val battery: YiBattery? = null,
     val sdSpace: YiSdSpace? = null,
     val settings: Map<String, String> = emptyMap(),
+    val timelapseVideoOptions: List<String> = listOf("0.5", "1", "2", "5", "10", "30", "60"),
+    val timelapsePhotoOptions: List<String> = listOf("0.5 sec", "1.0 sec", "2.0 sec", "5.0 sec", "10.0 sec", "30.0 sec", "60.0 sec"),
     val isRecording: Boolean = false,
     val isTimelapsePhotoRunning: Boolean = false,
     val isPhotoCapturing: Boolean = false,
@@ -67,13 +71,16 @@ data class YiUiState(
             val sys = settings["system_mode"] ?: "record"
             val cap = settings["capture_mode"] ?: "precise quality"
             val tlVideo = settings["timelapse_video"] ?: "off"
+            val recMode = settings["rec_mode"] ?: settings["record_mode"] ?: ""
             return if (sys == "record") {
-                if (tlVideo != "off" && tlVideo.isNotBlank()) YiShootMode.TIMELAPSE_VIDEO else YiShootMode.VIDEO
+                val isTl = (tlVideo.isNotBlank() && !tlVideo.equals("off", ignoreCase = true)) ||
+                    recMode.contains("timelapse", ignoreCase = true)
+                if (isTl) YiShootMode.TIMELAPSE_VIDEO else YiShootMode.VIDEO
             } else {
-                when (cap) {
-                    "precise quality cont." -> YiShootMode.TIMELAPSE_PHOTO
-                    "burst quality" -> YiShootMode.BURST
-                    "precise self quality" -> YiShootMode.TIMER
+                when {
+                    cap.contains("cont", ignoreCase = true) -> YiShootMode.TIMELAPSE_PHOTO
+                    cap.contains("burst", ignoreCase = true) -> YiShootMode.BURST
+                    cap.contains("self", ignoreCase = true) -> YiShootMode.TIMER
                     else -> YiShootMode.PHOTO
                 }
             }
@@ -82,7 +89,7 @@ data class YiUiState(
 
 /**
  * 프로세스 수명 주기 동안 카메라 연결, 포그라운드 서비스, 촬영 상태,
- * SD카드 저장 보호 및 다운로드를 유지하는 싱글톤 세션 매니저.
+ * SD카드 저장 보호 및 유형·날짜별 다운로드를 유지하는 싱글톤 세션 매니저.
  */
 class YiCameraSessionManager private constructor(private val appContext: Context) {
 
@@ -105,6 +112,12 @@ class YiCameraSessionManager private constructor(private val appContext: Context
     private var eventCollectorJob: Job? = null
     private var photoSaveGuardJob: Job? = null
     private var videoSaveGuardJob: Job? = null
+
+    /** 세션 중 촬영된 파일명별 촬영 유형 기억 (타임랩스 동영상 등 정확 분류용) */
+    private val capturedCategoryByFile = ConcurrentHashMap<String, CaptureCategory>()
+
+    @Volatile
+    private var lastStartedRecordCategory: CaptureCategory = CaptureCategory.VIDEO
 
     private val _uiState = MutableStateFlow(YiUiState())
     val uiState: StateFlow<YiUiState> = _uiState.asStateFlow()
@@ -200,9 +213,7 @@ class YiCameraSessionManager private constructor(private val appContext: Context
             newClient.connect()
             observeCameraEvents(newClient)
 
-            // 연결 직후 포그라운드 서비스 시작 (백그라운드 전환·화면 꺼짐에도 연결/촬영 유지)
             runCatching { YiForegroundService.start(appContext, "카메라 연결 및 동기화 중...") }
-
             runCatching { newClient.syncClock() }
 
             val allSettings = runCatching { newClient.getAllSettings() }.getOrDefault(linkedMapOf())
@@ -210,12 +221,19 @@ class YiCameraSessionManager private constructor(private val appContext: Context
             val sdSpace = runCatching { newClient.getSdSpace() }.getOrNull()
             val isRec = allSettings["app_status"] == "record"
             val isTlPhoto = allSettings["precise_cont_capturing"] == "on"
+
+            // 타임랩스 영상/사진 허용 간격 옵션을 카메라에서 동적으로 미리 읽어둔다.
+            val tlVideoOpts = fetchTimelapseVideoOptions(newClient)
+            val tlPhotoOpts = fetchTimelapsePhotoOptions(newClient)
+
             val vfOk = runCatching { newClient.startLiveView() }.isSuccess
 
             _uiState.update {
                 it.copy(
                     status = ConnectionStatus.CONNECTED,
                     settings = allSettings,
+                    timelapseVideoOptions = tlVideoOpts,
+                    timelapsePhotoOptions = tlPhotoOpts,
                     battery = battery,
                     sdSpace = sdSpace,
                     isRecording = isRec,
@@ -246,6 +264,24 @@ class YiCameraSessionManager private constructor(private val appContext: Context
                     errorMessage = "카메라 연결 실패: ${e.message ?: "Wi-Fi(YDXJ_*) 연결을 확인하세요."}"
                 )
             }
+        }
+    }
+
+    private suspend fun fetchTimelapseVideoOptions(active: YiProtocolClient): List<String> {
+        val fromCam = runCatching { active.getSettingOptions("timelapse_video").options }
+            .getOrDefault(emptyList())
+            .filter { !it.equals("off", ignoreCase = true) && it.isNotBlank() }
+        return if (fromCam.isNotEmpty()) fromCam else listOf("0.5", "1", "2", "5", "10", "30", "60")
+    }
+
+    private suspend fun fetchTimelapsePhotoOptions(active: YiProtocolClient): List<String> {
+        val fromCam = runCatching { active.getSettingOptions("precise_cont_time").options }
+            .getOrDefault(emptyList())
+            .filter { it.isNotBlank() }
+        return if (fromCam.isNotEmpty()) {
+            fromCam
+        } else {
+            listOf("0.5 sec", "1.0 sec", "2.0 sec", "5.0 sec", "10.0 sec", "30.0 sec", "60.0 sec")
         }
     }
 
@@ -290,6 +326,12 @@ class YiCameraSessionManager private constructor(private val appContext: Context
                             _uiState.update { it.copy(liveViewActive = false) }
                         }
                         "start_video_record" -> {
+                            val st = _uiState.value
+                            lastStartedRecordCategory = if (st.currentShootMode == YiShootMode.TIMELAPSE_VIDEO) {
+                                CaptureCategory.TIMELAPSE_VIDEO
+                            } else {
+                                CaptureCategory.VIDEO
+                            }
                             _uiState.update {
                                 it.copy(
                                     isRecording = true,
@@ -301,20 +343,45 @@ class YiCameraSessionManager private constructor(private val appContext: Context
                             refreshServiceNotification()
                         }
                         "video_record_complete" -> {
+                            note.param?.substringAfterLast('/')?.takeIf { it.isNotBlank() }?.let { fname ->
+                                capturedCategoryByFile[fname] = lastStartedRecordCategory
+                            }
                             onVideoRecordSaved()
                         }
                         "start_photo_capture" -> {
-                            _uiState.update { it.copy(isPhotoCapturing = true) }
-                            refreshServiceNotification()
+                            // 타임랩스 사진 진행 중에는 중지 버튼을 막지 않도록 isPhotoCapturing을 켜지 않는다!
+                            if (!_uiState.value.isTimelapsePhotoRunning) {
+                                _uiState.update { it.copy(isPhotoCapturing = true) }
+                                refreshServiceNotification()
+                            }
                         }
                         "photo_taken" -> {
-                            onPhotoSaved(note.param)
+                            val fname = note.param?.substringAfterLast('/')
+                            if (!fname.isNullOrBlank()) {
+                                val cat = when (_uiState.value.currentShootMode) {
+                                    YiShootMode.TIMELAPSE_PHOTO -> CaptureCategory.TIMELAPSE_PHOTO
+                                    YiShootMode.BURST -> CaptureCategory.BURST
+                                    else -> CaptureCategory.PHOTO
+                                }
+                                capturedCategoryByFile[fname] = cat
+                            }
+                            if (_uiState.value.isTimelapsePhotoRunning) {
+                                _uiState.update {
+                                    it.copy(
+                                        galleryDirty = true,
+                                        bannerMessage = if (fname != null) "타임랩스 촬영 저장: $fname" else "타임랩스 촬영 중..."
+                                    )
+                                }
+                            } else {
+                                onPhotoSaved(note.param)
+                            }
                         }
                         "precise_cont_complete" -> {
                             _uiState.update {
                                 it.copy(
                                     isTimelapsePhotoRunning = false,
                                     isPhotoCapturing = false,
+                                    isBusy = false,
                                     galleryDirty = true,
                                     bannerMessage = "타임랩스 사진 촬영이 저장·종료되었습니다."
                                 )
@@ -401,7 +468,6 @@ class YiCameraSessionManager private constructor(private val appContext: Context
         if (!_uiState.value.pendingGalleryRefresh) return
         if (_uiState.value.isCaptureOrSaving) return
         scope.launch {
-            // 카메라가 FAT32 파일시스템 flush를 마무리할 수 있도록 짧게 대기
             delay(450)
             if (!_uiState.value.isCaptureOrSaving && _uiState.value.pendingGalleryRefresh) {
                 _uiState.update { it.copy(pendingGalleryRefresh = false) }
@@ -415,9 +481,8 @@ class YiCameraSessionManager private constructor(private val appContext: Context
         heartbeatJob = scope.launch {
             while (isActive && client === activeClient && activeClient.isConnected) {
                 delay(15_000L)
-                // 사진 저장 직전/직후 간섭을 줄이기 위해 사진 캡처 중에는 잠시 건너뜀
-                if (_uiState.value.isPhotoCapturing) continue
-                runCatching { activeClient.getBattery() }.onSuccess { bat ->
+                if (_uiState.value.isPhotoCapturing || _uiState.value.isSavingMedia) continue
+                runCatching { activeClient.getBattery(timeoutMs = 3000L) }.onSuccess { bat ->
                     _uiState.update { it.copy(battery = bat) }
                     refreshServiceNotification()
                 }
@@ -462,6 +527,25 @@ class YiCameraSessionManager private constructor(private val appContext: Context
         }
     }
 
+    /**
+     * 카메라에 rec_mode 또는 record_mode 키가 있으면 타임랩스/일반 동영상 모드를 맞춰 준다.
+     */
+    private suspend fun configureRecModeIfSupported(active: YiProtocolClient, timelapse: Boolean) {
+        for (key in listOf("rec_mode", "record_mode")) {
+            val info = runCatching { active.getSettingOptions(key) }.getOrNull() ?: continue
+            if (info.permission != "settable" || info.options.isEmpty()) continue
+            val chosen = if (timelapse) {
+                info.options.firstOrNull { it.contains("timelapse", ignoreCase = true) }
+            } else {
+                info.options.firstOrNull { it.equals("record", ignoreCase = true) }
+                    ?: info.options.firstOrNull { !it.contains("timelapse", ignoreCase = true) && !it.contains("loop", ignoreCase = true) }
+            }
+            if (chosen != null) {
+                runCatching { active.setSetting(key, chosen) }
+            }
+        }
+    }
+
     fun selectShootMode(mode: YiShootMode) {
         val active = client ?: return
         if (_uiState.value.isCaptureOrSaving) {
@@ -474,13 +558,31 @@ class YiCameraSessionManager private constructor(private val appContext: Context
                 active.setSetting("system_mode", mode.systemMode)
                 when (mode) {
                     YiShootMode.VIDEO -> {
+                        configureRecModeIfSupported(active, timelapse = false)
                         runCatching { active.setSetting("timelapse_video", "off") }
                     }
                     YiShootMode.TIMELAPSE_VIDEO -> {
+                        // 루프 녹화가 켜져 있으면 타임랩스 영상 설정이 -14로 거부될 수 있어 먼저 끈다.
+                        runCatching { active.setSetting("loop_record", "off") }
+                        runCatching { active.setSetting("loop_rec", "off") }
+                        configureRecModeIfSupported(active, timelapse = true)
+
+                        val options = fetchTimelapseVideoOptions(active)
                         val current = _uiState.value.settings["timelapse_video"]
-                        if (current.isNullOrBlank() || current == "off") {
-                            active.setSetting("timelapse_video", "1")
+                        val target = if (!current.isNullOrBlank() && !current.equals("off", ignoreCase = true) && current in options) {
+                            current
+                        } else {
+                            options.firstOrNull { it == "1" || it.startsWith("1 ") || it.startsWith("1.") }
+                                ?: options.firstOrNull()
+                                ?: "1"
                         }
+                        active.setSetting("timelapse_video", target)
+                        _uiState.update { it.copy(timelapseVideoOptions = options) }
+                    }
+                    YiShootMode.TIMELAPSE_PHOTO -> {
+                        mode.captureMode?.let { active.setSetting("capture_mode", it) }
+                        val photoOpts = fetchTimelapsePhotoOptions(active)
+                        _uiState.update { it.copy(timelapsePhotoOptions = photoOpts) }
                     }
                     else -> {
                         mode.captureMode?.let { active.setSetting("capture_mode", it) }
@@ -505,72 +607,140 @@ class YiCameraSessionManager private constructor(private val appContext: Context
         }
     }
 
+    /**
+     * 타임랩스 영상 간격(timelapse_video)을 카메라 선행 조건(system_mode, loop_record, rec_mode)과 함께 안전하게 설정.
+     */
+    fun setTimelapseVideoInterval(interval: String) {
+        val active = client ?: return
+        if (_uiState.value.isCaptureOrSaving) {
+            _uiState.update { it.copy(errorMessage = "촬영 중에는 간격을 변경할 수 없습니다.") }
+            return
+        }
+        scope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            try {
+                runCatching { active.setSetting("system_mode", "record") }
+                runCatching { active.setSetting("loop_record", "off") }
+                runCatching { active.setSetting("loop_rec", "off") }
+                configureRecModeIfSupported(active, timelapse = !interval.equals("off", ignoreCase = true))
+
+                // 카메라가 허용하는 실제 옵션 문자열로 매칭 시도
+                val realOpts = runCatching { active.getSettingOptions("timelapse_video").options }
+                    .getOrDefault(emptyList())
+                val resolved = if (realOpts.isEmpty() || interval in realOpts) {
+                    interval
+                } else {
+                    realOpts.firstOrNull { it.trim().startsWith(interval.trim()) } ?: interval
+                }
+                active.setSetting("timelapse_video", resolved)
+                val updated = active.getAllSettings()
+                _uiState.update {
+                    it.copy(
+                        settings = updated,
+                        isBusy = false,
+                        bannerMessage = "타임랩스 영상 간격을 ${YiSettingLabels.labelForValue(resolved)}로 설정했습니다."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(isBusy = false, errorMessage = "타임랩스 영상 간격 설정 실패: ${e.message}")
+                }
+            }
+        }
+    }
+
+    /**
+     * 타임랩스 사진 간격(precise_cont_time)을 안전하게 설정.
+     */
+    fun setTimelapsePhotoInterval(interval: String) {
+        val active = client ?: return
+        if (_uiState.value.isCaptureOrSaving) {
+            _uiState.update { it.copy(errorMessage = "촬영 중에는 간격을 변경할 수 없습니다.") }
+            return
+        }
+        scope.launch {
+            _uiState.update { it.copy(isBusy = true, errorMessage = null) }
+            try {
+                runCatching { active.setSetting("system_mode", "capture") }
+                runCatching { active.setSetting("capture_mode", "precise quality cont.") }
+                active.setSetting("precise_cont_time", interval)
+                val updated = active.getAllSettings()
+                _uiState.update {
+                    it.copy(
+                        settings = updated,
+                        isBusy = false,
+                        bannerMessage = "타임랩스 사진 간격을 ${YiSettingLabels.labelForValue(interval)}로 설정했습니다."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(isBusy = false, errorMessage = "타임랩스 사진 간격 설정 실패: ${e.message}")
+                }
+            }
+        }
+    }
+
     fun triggerShutter() {
         val active = client ?: return
         val state = _uiState.value
+
+        // 1순위: 현재 녹화 중이면 모드/상태와 무관하게 무조건 즉시 녹화 중지(514) 실행!
+        if (state.isRecording) {
+            stopRecordingReliably(active)
+            return
+        }
+
+        // 2순위: 현재 타임랩스 사진 진행 중이면 무조건 즉시 타임랩스 중지(770 -> 폴백 514) 실행!
+        if (state.isTimelapsePhotoRunning) {
+            stopTimelapsePhotoReliably(active)
+            return
+        }
+
+        // 3순위: 단일 사진/영상 저장 마무리 중에는 중복 셔터 방지
         if (state.isPhotoCapturing || state.isSavingMedia) {
             _uiState.update { it.copy(bannerMessage = "이전 촬영 파일을 SD카드에 저장하는 중입니다...") }
             return
         }
+
         scope.launch {
             _uiState.update { it.copy(isBusy = true, errorMessage = null) }
             try {
                 val mode = state.currentShootMode
                 when {
                     mode == YiShootMode.VIDEO || mode == YiShootMode.TIMELAPSE_VIDEO -> {
-                        if (state.isRecording) {
-                            // 녹화 중지 -> video_record_complete 도착 전까지 SD카드 저장 보호 상태 유지
-                            _uiState.update { it.copy(isSavingMedia = true, bannerMessage = "녹화 파일을 SD카드에 저장하는 중...") }
-                            refreshServiceNotification()
-                            active.stopRecording()
-                            videoSaveGuardJob?.cancel()
-                            videoSaveGuardJob = scope.launch {
-                                delay(2500L)
-                                if (_uiState.value.isSavingMedia) {
-                                    onVideoRecordSaved()
-                                }
-                            }
+                        lastStartedRecordCategory = if (mode == YiShootMode.TIMELAPSE_VIDEO) {
+                            CaptureCategory.TIMELAPSE_VIDEO
                         } else {
-                            active.startRecording()
-                            _uiState.update {
-                                it.copy(
-                                    isRecording = true,
-                                    isBusy = false,
-                                    bannerMessage = "녹화를 시작했습니다."
-                                )
-                            }
-                            startRecordTimer(0)
-                            refreshServiceNotification()
+                            CaptureCategory.VIDEO
                         }
+                        active.startRecording()
+                        _uiState.update {
+                            it.copy(
+                                isRecording = true,
+                                isBusy = false,
+                                bannerMessage = if (mode == YiShootMode.TIMELAPSE_VIDEO) {
+                                    "타임랩스 영상 녹화를 시작했습니다."
+                                } else {
+                                    "녹화를 시작했습니다."
+                                }
+                            )
+                        }
+                        startRecordTimer(0)
+                        refreshServiceNotification()
                     }
                     mode == YiShootMode.TIMELAPSE_PHOTO -> {
-                        if (state.isTimelapsePhotoRunning) {
-                            active.stopTimelapsePhoto()
-                            _uiState.update {
-                                it.copy(
-                                    isTimelapsePhotoRunning = false,
-                                    isBusy = false,
-                                    galleryDirty = true,
-                                    bannerMessage = "타임랩스 사진 촬영을 중지했습니다."
-                                )
-                            }
-                            refreshServiceNotification()
-                            maybeRunPendingGalleryRefresh()
-                        } else {
-                            active.takePhoto()
-                            _uiState.update {
-                                it.copy(
-                                    isTimelapsePhotoRunning = true,
-                                    isBusy = false,
-                                    bannerMessage = "타임랩스 사진 촬영을 시작했습니다."
-                                )
-                            }
-                            refreshServiceNotification()
+                        active.takePhoto()
+                        _uiState.update {
+                            it.copy(
+                                isTimelapsePhotoRunning = true,
+                                isPhotoCapturing = false,
+                                isBusy = false,
+                                bannerMessage = "타임랩스 사진 촬영을 시작했습니다."
+                            )
                         }
+                        refreshServiceNotification()
                     }
                     else -> {
-                        // 일반/연사/타이머 사진: 769 응답 직후에는 아직 카메라가 JPEG를 SD카드에 쓰는 중이므로
-                        // photo_taken 알림이 올 때까지 isPhotoCapturing = true로 보호한다.
                         _uiState.update {
                             it.copy(
                                 isPhotoCapturing = true,
@@ -612,10 +782,97 @@ class YiCameraSessionManager private constructor(private val appContext: Context
         }
     }
 
-    /**
-     * 갤러리 탭으로 이동했을 때 호출:
-     * 촬영/저장 중에는 SD카드 조회 명령(1283/1282)을 보내지 않아 파일 손실·저장 실패를 방지한다.
-     */
+    private fun stopRecordingReliably(active: YiProtocolClient) {
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    isSavingMedia = true,
+                    errorMessage = null,
+                    bannerMessage = "녹화 중지 및 SD카드 저장 중..."
+                )
+            }
+            refreshServiceNotification()
+            val stopRes = runCatching { active.stopRecording() }
+            if (stopRes.isSuccess) {
+                // 514 성공 시 즉시 녹화 상태를 해제하고, video_record_complete가 안 와도 2초 후 저장 완료 처리
+                stopRecordTimer()
+                _uiState.update {
+                    it.copy(
+                        isRecording = false,
+                        isBusy = false,
+                        recordSeconds = 0,
+                        galleryDirty = true
+                    )
+                }
+                videoSaveGuardJob?.cancel()
+                videoSaveGuardJob = scope.launch {
+                    delay(2000L)
+                    if (_uiState.value.isSavingMedia) {
+                        onVideoRecordSaved()
+                    }
+                }
+            } else {
+                // 514가 오류(-14 등)를 반환한 경우 실제 카메라 app_status를 확인해 상태 꼬임을 자동 복구
+                val realSettings = runCatching { active.getAllSettings() }.getOrNull()
+                val stillRec = realSettings?.get("app_status") == "record"
+                if (!stillRec) {
+                    onVideoRecordSaved()
+                } else {
+                    // 한 번 더 514 재시도
+                    val retry = runCatching { active.stopRecording() }
+                    if (retry.isSuccess) {
+                        onVideoRecordSaved()
+                    } else {
+                        _uiState.update {
+                            it.copy(
+                                isBusy = false,
+                                isSavingMedia = false,
+                                errorMessage = "녹화 중지 실패: ${stopRes.exceptionOrNull()?.message ?: "다시 시도해 주세요."}"
+                            )
+                        }
+                        refreshServiceNotification()
+                    }
+                }
+            }
+        }
+    }
+
+    private fun stopTimelapsePhotoReliably(active: YiProtocolClient) {
+        scope.launch {
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    errorMessage = null,
+                    bannerMessage = "타임랩스 사진 촬영을 중지하는 중..."
+                )
+            }
+            val res770 = runCatching { active.stopTimelapsePhoto() }
+            if (res770.isFailure) {
+                // 일부 펌웨어 폴백: 514 시도
+                runCatching { active.stopRecording() }
+            }
+            val updated = runCatching { active.getAllSettings() }.getOrNull()
+            val stillRunning = updated?.get("precise_cont_capturing") == "on"
+            _uiState.update {
+                it.copy(
+                    settings = updated ?: it.settings,
+                    isTimelapsePhotoRunning = stillRunning,
+                    isPhotoCapturing = false,
+                    isBusy = false,
+                    galleryDirty = true,
+                    bannerMessage = if (!stillRunning) "타임랩스 사진 촬영을 중지했습니다." else null,
+                    errorMessage = if (stillRunning) "타임랩스 중지에 실패했습니다. 다시 눌러주세요." else null
+                )
+            }
+            refreshServiceNotification()
+            if (!stillRunning) {
+                refreshSpace()
+                maybeRunPendingGalleryRefresh()
+            }
+        }
+    }
+
     fun onGalleryTabOpened() {
         val state = _uiState.value
         if (state.status != ConnectionStatus.CONNECTED) return
@@ -679,19 +936,24 @@ class YiCameraSessionManager private constructor(private val appContext: Context
         if (_uiState.value.isLoadingMedia || _uiState.value.isCaptureOrSaving) return
         _uiState.update { it.copy(isLoadingMedia = true, errorMessage = null) }
         val tcpFiles = runCatching { active.listMediaFiles() }.getOrNull()
-        val finalFiles = if (!tcpFiles.isNullOrEmpty()) {
+        val rawFiles = if (!tcpFiles.isNullOrEmpty()) {
             tcpFiles
         } else {
             runCatching { wifiBinder.listMediaFilesViaHttp(_uiState.value.host) }
                 .getOrDefault(tcpFiles ?: emptyList())
         }
+        // 세션 중 촬영된 유형 정보(예: 타임랩스 동영상)를 파일 항목에 반영
+        val enriched = rawFiles.map { f ->
+            val cat = CaptureCategory.infer(f.name, f.type, capturedCategoryByFile[f.name])
+            f.copy(category = cat)
+        }
         _uiState.update {
             it.copy(
-                mediaFiles = finalFiles,
+                mediaFiles = enriched,
                 isLoadingMedia = false,
                 galleryDirty = false,
                 pendingGalleryRefresh = false,
-                bannerMessage = "파일 ${finalFiles.size}개를 불러왔습니다."
+                bannerMessage = "파일 ${enriched.size}개를 불러왔습니다."
             )
         }
     }
@@ -755,6 +1017,16 @@ class YiCameraSessionManager private constructor(private val appContext: Context
     }
 
     fun applySetting(key: String, value: String) {
+        if (key == "timelapse_video") {
+            dismissSettingPicker()
+            setTimelapseVideoInterval(value)
+            return
+        }
+        if (key == "precise_cont_time") {
+            dismissSettingPicker()
+            setTimelapsePhotoInterval(value)
+            return
+        }
         val active = client ?: return
         scope.launch {
             _uiState.update { it.copy(isBusy = true, activeOptionKey = null, activeOptions = null) }
@@ -786,36 +1058,64 @@ class YiCameraSessionManager private constructor(private val appContext: Context
             return
         }
         scope.launch {
+            downloadSingleInternal(media)
+        }
+    }
+
+    fun downloadMultipleMedia(files: List<YiMediaFile>) {
+        if (files.isEmpty()) return
+        if (_uiState.value.isCaptureOrSaving) {
+            _uiState.update { it.copy(errorMessage = "촬영 중에는 다운로드할 수 없습니다.") }
+            return
+        }
+        scope.launch {
+            var successCount = 0
+            for (media in files) {
+                if (_uiState.value.status != ConnectionStatus.CONNECTED || _uiState.value.isCaptureOrSaving) {
+                    break
+                }
+                if (downloadSingleInternal(media, silentBanner = true)) {
+                    successCount++
+                }
+            }
+            _uiState.update {
+                it.copy(bannerMessage = "유형·날짜별 폴더로 ${successCount}/${files.size}개 저장 완료")
+            }
+        }
+    }
+
+    private suspend fun downloadSingleInternal(media: YiMediaFile, silentBanner: Boolean = false): Boolean {
+        _uiState.update {
+            it.copy(
+                downloadProgress = it.downloadProgress + (media.remotePath to 0.01f),
+                errorMessage = null
+            )
+        }
+        refreshServiceNotification()
+        return try {
+            val savedPath = wifiBinder.downloadToGallery(media) { progress ->
+                _uiState.update {
+                    it.copy(downloadProgress = it.downloadProgress + (media.remotePath to progress))
+                }
+                refreshServiceNotification()
+            }
             _uiState.update {
                 it.copy(
-                    downloadProgress = it.downloadProgress + (media.remotePath to 0.01f),
-                    errorMessage = null
+                    downloadProgress = it.downloadProgress - media.remotePath,
+                    bannerMessage = if (silentBanner) it.bannerMessage else "저장 완료: $savedPath"
                 )
             }
             refreshServiceNotification()
-            try {
-                val savedPath = wifiBinder.downloadToGallery(media) { progress ->
-                    _uiState.update {
-                        it.copy(downloadProgress = it.downloadProgress + (media.remotePath to progress))
-                    }
-                    refreshServiceNotification()
-                }
-                _uiState.update {
-                    it.copy(
-                        downloadProgress = it.downloadProgress - media.remotePath,
-                        bannerMessage = "저장 완료: $savedPath"
-                    )
-                }
-                refreshServiceNotification()
-            } catch (e: Exception) {
-                _uiState.update {
-                    it.copy(
-                        downloadProgress = it.downloadProgress - media.remotePath,
-                        errorMessage = "다운로드 실패 (${media.name}): ${e.message}"
-                    )
-                }
-                refreshServiceNotification()
+            true
+        } catch (e: Exception) {
+            _uiState.update {
+                it.copy(
+                    downloadProgress = it.downloadProgress - media.remotePath,
+                    errorMessage = "다운로드 실패 (${media.name}): ${e.message}"
+                )
             }
+            refreshServiceNotification()
+            false
         }
     }
 

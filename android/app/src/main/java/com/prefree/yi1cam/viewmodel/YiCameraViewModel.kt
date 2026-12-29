@@ -24,6 +24,8 @@ class YiCameraViewModel(application: Application) : AndroidViewModel(application
     fun disconnect() = session.disconnect()
     fun restartLiveView() = session.restartLiveView()
     fun selectShootMode(mode: YiShootMode) = session.selectShootMode(mode)
+    fun setTimelapseVideoInterval(interval: String) = session.setTimelapseVideoInterval(interval)
+    fun setTimelapsePhotoInterval(interval: String) = session.setTimelapsePhotoInterval(interval)
     fun triggerShutter() = session.triggerShutter()
     fun syncClockNow() = session.syncClockNow()
     fun openSettingPicker(key: String) = session.openSettingPicker(key)
@@ -33,6 +35,7 @@ class YiCameraViewModel(application: Application) : AndroidViewModel(application
     fun stopCaptureAndRefreshGallery() = session.stopCaptureAndRefreshGallery()
     fun refreshGallery() = session.refreshGallery()
     fun downloadMedia(media: YiMediaFile) = session.downloadMedia(media)
+    fun downloadMultipleMedia(files: List<YiMediaFile>) = session.downloadMultipleMedia(files)
     fun deleteMedia(media: YiMediaFile) = session.deleteMedia(media)
     fun formatSdCard() = session.formatSdCard()
 }

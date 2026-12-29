@@ -325,8 +325,8 @@ class YiProtocolClient(
         return YiSettingOptionInfo(key, permission, options)
     }
 
-    suspend fun getBattery(): YiBattery {
-        val resp = sendCommand(MSG_GET_BATTERY)
+    suspend fun getBattery(timeoutMs: Long = 3000L): YiBattery {
+        val resp = sendCommand(MSG_GET_BATTERY, timeoutMs = timeoutMs)
         val type = resp.optString("type", "battery")
         val rawLevel = resp.opt("param")?.toString()?.toIntOrNull() ?: 0
         return YiBattery(
@@ -357,11 +357,11 @@ class YiProtocolClient(
     }
 
     suspend fun startRecording() {
-        sendCommand(MSG_START_RECORD)
+        sendCommand(MSG_START_RECORD, timeoutMs = 10000L)
     }
 
     suspend fun stopRecording() {
-        sendCommand(MSG_STOP_RECORD)
+        sendCommand(MSG_STOP_RECORD, timeoutMs = 12000L)
     }
 
     suspend fun getRecordingTimeSeconds(): Int {
@@ -370,11 +370,11 @@ class YiProtocolClient(
     }
 
     suspend fun takePhoto() {
-        sendCommand(MSG_TAKE_PHOTO)
+        sendCommand(MSG_TAKE_PHOTO, timeoutMs = 10000L)
     }
 
     suspend fun stopTimelapsePhoto() {
-        sendCommand(MSG_STOP_TIMELAPSE_PHOTO)
+        sendCommand(MSG_STOP_TIMELAPSE_PHOTO, timeoutMs = 10000L)
     }
 
     suspend fun formatSdCard() {
