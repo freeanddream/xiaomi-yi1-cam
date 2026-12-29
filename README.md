@@ -27,5 +27,5 @@ curl -fsSL https://raw.githubusercontent.com/freeanddream/xiaomi-yi1-cam/main/in
 
 ## Android 설치 (APK)
 
-1. [Releases (v1.0.0)](https://github.com/freeanddream/xiaomi-yi1-cam/releases/latest)에서 `yi1-cam-v1.0.0.apk`를 다운로드해 설치합니다.
+1. 스마트폰에서 [yi1-cam-v1.0.0.apk 바로 다운로드](https://github.com/freeanddream/xiaomi-yi1-cam/raw/main/releases/yi1-cam-v1.0.0.apk)를 눌러 설치합니다.
 2. 카메라 Wi-Fi를 켜고 앱에서 **YDXJ_ Wi-Fi 자동 검색 및 연결**(기본 비밀번호 `1234567890`)을 누릅니다.
