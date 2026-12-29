@@ -19,7 +19,7 @@ if [ "$MODE" = "workspace" ]; then
 cat <<'__YI_EOF__' > "$APP_DIR/Cargo.toml"
 [package]
 name = "yi-cam-rs"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 
 [dependencies]
@@ -36,7 +36,7 @@ else
 cat <<'__YI_EOF__' > "$APP_DIR/Cargo.toml"
 [package]
 name = "yi-cam-rs"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2021"
 
 [dependencies]
@@ -186,6 +186,7 @@ pub fn error_message_ko(rval: i64) -> String {
         -14 => "현재 상태에서는 변경할 수 없습니다. (녹화 중인지 확인하세요)".to_string(),
         -16 => "카메라가 다른 작업을 처리 중입니다.".to_string(),
         -17 => "SD카드가 없거나 인식할 수 없습니다.".to_string(),
+        -18 => "SD카드 쓰기 보호 또는 메모리 오류가 발생했습니다.".to_string(),
         -21 => "카메라가 사용 중이거나 다른 기기와 연결되어 있습니다.".to_string(),
         -24 => "SD카드 저장 공간이 부족합니다.".to_string(),
         -27 => "SD카드가 없거나 쓰기 오류가 발생했습니다.".to_string(),
@@ -1122,14 +1123,23 @@ mod tests {
 
         let handle = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 512];
-            let _ = sock.read(&mut req_buf);
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
             );
             sock.write_all(header.as_bytes()).unwrap();
             sock.write_all(&payload).unwrap();
             sock.flush().unwrap();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            let _ = sock.read(&mut tmp);
         });
 
         let tmp_file = std::env::temp_dir().join("yi_cam_rs_download_test.bin");
@@ -1371,7 +1381,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1449,13 +1459,13 @@ enum GalleryFilter {
 enum WorkerCmd {
     Connect { host: String, auto_sync_clock: bool },
     Disconnect,
-    Heartbeat,
     RestartLiveView,
     SelectMode(ShootMode),
     TriggerShutter {
         mode: ShootMode,
         currently_recording: bool,
         currently_tl_photo: bool,
+        selftime_secs: u64,
     },
     SyncClock,
     FetchOptions(String),
@@ -1488,11 +1498,19 @@ enum WorkerEvent {
     },
     RecordingState {
         recording: bool,
+        saving: bool,
         secs: u64,
+        gallery_dirty: bool,
+        message: String,
+    },
+    PhotoCaptureState {
+        capturing: bool,
+        gallery_dirty: bool,
         message: String,
     },
     TimelapsePhotoState {
         running: bool,
+        gallery_dirty: bool,
         message: String,
     },
     OptionsLoaded(SettingOptions),
@@ -1531,12 +1549,15 @@ pub struct YiCamApp {
     sd_space: Option<SdSpaceInfo>,
     is_recording: bool,
     is_tl_photo: bool,
+    is_photo_capturing: bool,
+    is_saving_media: bool,
     record_seconds: u64,
     last_record_tick: Instant,
-    last_heartbeat: Instant,
 
     media_files: Vec<MediaItem>,
     loading_gallery: bool,
+    gallery_dirty: bool,
+    pending_gallery_refresh: bool,
     download_progress: HashMap<String, f32>,
 
     active_options: Option<SettingOptions>,
@@ -1574,11 +1595,14 @@ impl YiCamApp {
             sd_space: None,
             is_recording: false,
             is_tl_photo: false,
+            is_photo_capturing: false,
+            is_saving_media: false,
             record_seconds: 0,
             last_record_tick: Instant::now(),
-            last_heartbeat: Instant::now(),
             media_files: Vec::new(),
             loading_gallery: false,
+            gallery_dirty: true,
+            pending_gallery_refresh: false,
             download_progress: HashMap::new(),
             active_options: None,
             pending_delete: None,
@@ -1591,6 +1615,17 @@ impl YiCamApp {
             cmd_tx,
             evt_rx,
         }
+    }
+
+    fn is_capture_or_saving(&self) -> bool {
+        self.is_recording || self.is_tl_photo || self.is_photo_capturing || self.is_saving_media
+    }
+
+    fn selftime_secs(&self) -> u64 {
+        self.settings
+            .get("precise_selftime")
+            .and_then(|s| s.chars().filter(|c| c.is_ascii_digit()).collect::<String>().parse().ok())
+            .unwrap_or(5)
     }
 
     fn current_mode(&self) -> ShootMode {
@@ -1638,6 +1673,31 @@ impl YiCamApp {
         self.last_frame_seq = 0;
     }
 
+    fn request_gallery_refresh_safely(&mut self) {
+        if self.is_recording || self.is_tl_photo {
+            self.status_banner = "촬영 중에는 SD카드 저장 보호를 위해 갤러리 조회가 대기됩니다.".to_string();
+            return;
+        }
+        if self.is_photo_capturing || self.is_saving_media {
+            self.pending_gallery_refresh = true;
+            self.status_banner = "방금 촬영한 파일을 SD카드에 저장 중입니다. 완료 즉시 목록을 자동으로 불러옵니다.".to_string();
+            return;
+        }
+        if !self.loading_gallery {
+            self.loading_gallery = true;
+            self.pending_gallery_refresh = false;
+            let _ = self.cmd_tx.send(WorkerCmd::RefreshGallery);
+        }
+    }
+
+    fn maybe_run_pending_gallery_refresh(&mut self) {
+        if self.pending_gallery_refresh && !self.is_capture_or_saving() && !self.loading_gallery {
+            self.pending_gallery_refresh = false;
+            self.loading_gallery = true;
+            let _ = self.cmd_tx.send(WorkerCmd::RefreshGallery);
+        }
+    }
+
     fn process_events(&mut self, ctx: &egui::Context) {
         while let Ok(evt) = self.evt_rx.try_recv() {
             match evt {
@@ -1659,9 +1719,12 @@ impl YiCamApp {
                     self.sd_space = sd_space;
                     self.is_recording = is_recording;
                     self.is_tl_photo = is_tl_photo;
+                    self.is_photo_capturing = false;
+                    self.is_saving_media = false;
+                    self.gallery_dirty = true;
+                    self.pending_gallery_refresh = false;
                     self.record_seconds = record_secs;
                     self.last_record_tick = Instant::now();
-                    self.last_heartbeat = Instant::now();
                     self.error_banner = None;
                     self.status_banner = message;
                     if vf_started {
@@ -1673,6 +1736,9 @@ impl YiCamApp {
                     self.busy = false;
                     self.is_recording = false;
                     self.is_tl_photo = false;
+                    self.is_photo_capturing = false;
+                    self.is_saving_media = false;
+                    self.pending_gallery_refresh = false;
                     self.record_seconds = 0;
                     self.stop_live_receiver();
                     self.status_banner = msg;
@@ -1695,19 +1761,47 @@ impl YiCamApp {
                 }
                 WorkerEvent::RecordingState {
                     recording,
+                    saving,
                     secs,
+                    gallery_dirty,
                     message,
                 } => {
                     self.busy = false;
                     self.is_recording = recording;
+                    self.is_saving_media = saving;
                     self.record_seconds = secs;
                     self.last_record_tick = Instant::now();
+                    if gallery_dirty {
+                        self.gallery_dirty = true;
+                    }
                     self.status_banner = message;
+                    self.maybe_run_pending_gallery_refresh();
                 }
-                WorkerEvent::TimelapsePhotoState { running, message } => {
+                WorkerEvent::PhotoCaptureState {
+                    capturing,
+                    gallery_dirty,
+                    message,
+                } => {
+                    self.busy = false;
+                    self.is_photo_capturing = capturing;
+                    if gallery_dirty {
+                        self.gallery_dirty = true;
+                    }
+                    self.status_banner = message;
+                    self.maybe_run_pending_gallery_refresh();
+                }
+                WorkerEvent::TimelapsePhotoState {
+                    running,
+                    gallery_dirty,
+                    message,
+                } => {
                     self.busy = false;
                     self.is_tl_photo = running;
+                    if gallery_dirty {
+                        self.gallery_dirty = true;
+                    }
                     self.status_banner = message;
+                    self.maybe_run_pending_gallery_refresh();
                 }
                 WorkerEvent::OptionsLoaded(opts) => {
                     self.busy = false;
@@ -1715,6 +1809,8 @@ impl YiCamApp {
                 }
                 WorkerEvent::GalleryLoaded(items) => {
                     self.loading_gallery = false;
+                    self.gallery_dirty = false;
+                    self.pending_gallery_refresh = false;
                     self.status_banner = format!("SD카드 파일 {}개를 불러왔습니다.", items.len());
                     self.media_files = items;
                 }
@@ -1743,6 +1839,7 @@ impl YiCamApp {
                 WorkerEvent::SdFormatted(space) => {
                     self.busy = false;
                     self.media_files.clear();
+                    self.gallery_dirty = false;
                     self.sd_space = space;
                     self.status_banner = "SD카드 포맷이 완료되었습니다.".to_string();
                 }
@@ -1759,6 +1856,8 @@ impl YiCamApp {
                 WorkerEvent::Error(err) => {
                     self.busy = false;
                     self.loading_gallery = false;
+                    self.is_photo_capturing = false;
+                    self.is_saving_media = false;
                     self.error_banner = Some(err);
                 }
             }
@@ -1784,15 +1883,12 @@ impl YiCamApp {
             }
         }
 
-        // 녹화 타이머 및 15초 주기 Keepalive
-        if self.connected {
-            if self.is_recording && self.last_record_tick.elapsed() >= Duration::from_secs(1) {
-                self.record_seconds += 1;
+        // 녹화 타이머 UI 보간 (창 최소화 시에도 실제 경과 시간을 반영)
+        if self.connected && self.is_recording {
+            let elapsed = self.last_record_tick.elapsed().as_secs();
+            if elapsed >= 1 {
+                self.record_seconds += elapsed;
                 self.last_record_tick = Instant::now();
-            }
-            if self.last_heartbeat.elapsed() >= Duration::from_secs(15) {
-                self.last_heartbeat = Instant::now();
-                let _ = self.cmd_tx.send(WorkerCmd::Heartbeat);
             }
         }
     }
@@ -1863,6 +1959,8 @@ impl YiCamApp {
 
     fn render_control_tab(&mut self, ui: &mut egui::Ui) {
         let mode = self.current_mode();
+        let locked = self.is_capture_or_saving();
+
         ui.columns(2, |cols| {
             // 좌측: 실시간 RTSP 라이브뷰
             cols[0].group(|ui| {
@@ -1877,6 +1975,11 @@ impl YiCamApp {
                         ui.colored_label(
                             egui::Color32::from_rgb(139, 195, 74),
                             "● 타임랩스 사진 촬영 중",
+                        );
+                    } else if self.is_photo_capturing || self.is_saving_media {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(255, 202, 40),
+                            "● SD카드 저장 중...",
                         );
                     }
                 });
@@ -1907,7 +2010,13 @@ impl YiCamApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    if ui.button("라이브뷰 다시 연결").clicked() {
+                    if ui
+                        .add_enabled(
+                            !self.is_photo_capturing && !self.is_saving_media,
+                            egui::Button::new("라이브뷰 다시 연결"),
+                        )
+                        .clicked()
+                    {
                         self.busy = true;
                         let _ = self.cmd_tx.send(WorkerCmd::RestartLiveView);
                     }
@@ -1929,7 +2038,7 @@ impl YiCamApp {
                 ui.strong("촬영 모드");
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    let mode_locked = self.busy || self.is_recording || self.is_tl_photo;
+                    let mode_locked = self.busy || locked;
                     for m in ShootMode::ALL {
                         if ui
                             .add_enabled(
@@ -1948,7 +2057,10 @@ impl YiCamApp {
                 ui.separator();
                 ui.add_space(12.0);
 
-                let btn_label = if self.is_recording {
+                let saving_now = self.is_photo_capturing || self.is_saving_media;
+                let btn_label = if saving_now {
+                    "SD카드 저장 중..."
+                } else if self.is_recording {
                     "■ 녹화 중지"
                 } else if self.is_tl_photo {
                     "■ 타임랩스 중지"
@@ -1958,7 +2070,9 @@ impl YiCamApp {
                     "◎ 사진 촬영"
                 };
 
-                let btn_color = if self.is_recording || self.is_tl_photo || mode.is_video_family() {
+                let btn_color = if saving_now {
+                    egui::Color32::from_rgb(160, 125, 30)
+                } else if self.is_recording || self.is_tl_photo || mode.is_video_family() {
                     egui::Color32::from_rgb(211, 47, 47)
                 } else {
                     egui::Color32::from_rgb(104, 159, 56)
@@ -1972,12 +2086,13 @@ impl YiCamApp {
                 .fill(btn_color)
                 .min_size(egui::vec2(ui.available_width(), 56.0));
 
-                if ui.add_enabled(!self.busy, btn).clicked() {
+                if ui.add_enabled(!self.busy && !saving_now, btn).clicked() {
                     self.busy = true;
                     let _ = self.cmd_tx.send(WorkerCmd::TriggerShutter {
                         mode,
                         currently_recording: self.is_recording,
                         currently_tl_photo: self.is_tl_photo,
+                        selftime_secs: self.selftime_secs(),
                     });
                 }
 
@@ -2008,6 +2123,40 @@ impl YiCamApp {
     }
 
     fn render_gallery_tab(&mut self, ui: &mut egui::Ui) {
+        let locked = self.is_capture_or_saving();
+
+        // 촬영·저장 보호 배너
+        if self.is_recording || self.is_tl_photo {
+            ui.group(|ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 110, 110),
+                        "촬영 중에는 SD카드 파일 손실을 막기 위해 갤러리 조회·다운로드가 일시 잠겨 있습니다.",
+                    );
+                    if ui.button("촬영 중지 후 안전하게 갤러리 불러오기").clicked() {
+                        self.pending_gallery_refresh = true;
+                        self.busy = true;
+                        let mode = self.current_mode();
+                        let _ = self.cmd_tx.send(WorkerCmd::TriggerShutter {
+                            mode,
+                            currently_recording: self.is_recording,
+                            currently_tl_photo: self.is_tl_photo,
+                            selftime_secs: self.selftime_secs(),
+                        });
+                    }
+                });
+            });
+            ui.add_space(4.0);
+        } else if self.is_photo_capturing || self.is_saving_media {
+            ui.group(|ui| {
+                ui.colored_label(
+                    egui::Color32::from_rgb(255, 213, 79),
+                    "방금 촬영한 파일을 SD카드에 저장하는 중입니다. 완료 즉시 목록을 자동으로 불러옵니다...",
+                );
+            });
+            ui.add_space(4.0);
+        }
+
         ui.horizontal(|ui| {
             ui.label("저장 폴더:");
             ui.monospace(self.config.download_dir.display().to_string());
@@ -2019,11 +2168,10 @@ impl YiCamApp {
             }
             ui.separator();
             if ui
-                .add_enabled(!self.loading_gallery, egui::Button::new("목록 새로고침"))
+                .add_enabled(!self.loading_gallery && !locked, egui::Button::new("목록 새로고침"))
                 .clicked()
             {
-                self.loading_gallery = true;
-                let _ = self.cmd_tx.send(WorkerCmd::RefreshGallery);
+                self.request_gallery_refresh_safely();
             }
         });
 
@@ -2056,7 +2204,7 @@ impl YiCamApp {
             .collect();
 
         if filtered.is_empty() {
-            ui.label("표시할 촬영 파일이 없습니다. [목록 새로고침]을 눌러 확인해 보세요.");
+            ui.label("표시할 촬영 파일이 없습니다. 촬영 완료 후 [목록 새로고침]을 눌러 확인해 보세요.");
             return;
         }
 
@@ -2081,13 +2229,13 @@ impl YiCamApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let downloading = self.download_progress.contains_key(&item.remote_path);
                             if ui
-                                .add_enabled(!downloading && !self.busy, egui::Button::new("삭제"))
+                                .add_enabled(!downloading && !self.busy && !locked, egui::Button::new("삭제"))
                                 .clicked()
                             {
                                 self.pending_delete = Some(item.clone());
                             }
                             if ui
-                                .add_enabled(!downloading, egui::Button::new("PC로 저장"))
+                                .add_enabled(!downloading && !locked, egui::Button::new("PC로 저장"))
                                 .clicked()
                             {
                                 self.download_progress
@@ -2109,6 +2257,8 @@ impl YiCamApp {
     }
 
     fn render_settings_tab(&mut self, ui: &mut egui::Ui) {
+        let locked = self.is_capture_or_saving();
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.group(|ui| {
                 ui.strong("카메라 정보 및 시간 동기화");
@@ -2124,7 +2274,7 @@ impl YiCamApp {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!self.busy, egui::Button::new("PC 시간으로 지금 동기화"))
+                        .add_enabled(!self.busy && !locked, egui::Button::new("PC 시간으로 지금 동기화"))
                         .clicked()
                     {
                         self.busy = true;
@@ -2161,7 +2311,7 @@ impl YiCamApp {
                         ui.label(label_for_key(&key));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
-                                .add_enabled(!self.busy, egui::Button::new("변경"))
+                                .add_enabled(!self.busy && !locked, egui::Button::new("변경"))
                                 .clicked()
                             {
                                 self.busy = true;
@@ -2178,7 +2328,7 @@ impl YiCamApp {
             ui.add_space(6.0);
             if ui
                 .add_enabled(
-                    !self.busy,
+                    !self.busy && !locked,
                     egui::Button::new(
                         egui::RichText::new("SD카드 포맷 (모든 파일 영구 삭제)")
                             .color(egui::Color32::from_rgb(255, 110, 110)),
@@ -2289,9 +2439,8 @@ impl eframe::App for YiCamApp {
                         .clicked()
                     {
                         self.tab = Tab::Gallery;
-                        if self.media_files.is_empty() && !self.loading_gallery {
-                            self.loading_gallery = true;
-                            let _ = self.cmd_tx.send(WorkerCmd::RefreshGallery);
+                        if self.gallery_dirty || self.media_files.is_empty() {
+                            self.request_gallery_refresh_safely();
                         }
                     }
                     ui.selectable_value(&mut self.tab, Tab::Settings, "카메라 설정");
@@ -2327,7 +2476,6 @@ impl eframe::App for YiCamApp {
 
         self.render_modals(ctx);
 
-        // 라이브뷰 및 백그라운드 이벤트 갱신 주기
         if self.connected || self.busy || !self.download_progress.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
@@ -2344,358 +2492,457 @@ impl Drop for YiCamApp {
 fn spawn_worker(cmd_rx: Receiver<WorkerCmd>, evt_tx: Sender<WorkerEvent>) {
     thread::spawn(move || {
         let mut client: Option<YiClient> = None;
+        let mut last_heartbeat = Instant::now();
+        let mut photo_deadline: Option<Instant> = None;
+        let mut video_save_deadline: Option<Instant> = None;
 
-        while let Ok(cmd) = cmd_rx.recv() {
-            match cmd {
-                WorkerCmd::Connect {
-                    host,
-                    auto_sync_clock,
-                } => {
-                    if let Some(old) = client.take() {
-                        old.disconnect();
-                    }
-                    match YiClient::connect(&host, DEFAULT_PORT) {
-                        Ok(mut c) => {
-                            let clock_note = if auto_sync_clock {
-                                match c.sync_clock_now() {
-                                    Ok(t) => format!(" (시간 동기화: {t})"),
-                                    Err(_) => String::new(),
-                                }
-                            } else {
-                                String::new()
-                            };
-                            let settings = c.get_all_settings().unwrap_or_default();
-                            let battery = c.get_battery().ok();
-                            let sd_space = c.get_sd_space().ok();
-                            let is_recording =
-                                settings.get("app_status").map(String::as_str) == Some("record");
-                            let is_tl_photo = settings
-                                .get("precise_cont_capturing")
-                                .map(String::as_str)
-                                == Some("on");
-                            let record_secs = if is_recording {
-                                c.get_record_time_seconds().unwrap_or(0)
-                            } else {
-                                0
-                            };
-                            let vf_started = c.start_live_view().is_ok();
-                            let host_str = c.host().to_string();
-                            client = Some(c);
-                            let _ = evt_tx.send(WorkerEvent::Connected {
-                                host: host_str,
-                                settings,
-                                battery,
-                                sd_space,
-                                is_recording,
-                                is_tl_photo,
-                                record_secs,
-                                vf_started,
-                                message: format!("카메라 연결 완료{clock_note}"),
-                            });
+        loop {
+            match cmd_rx.recv_timeout(Duration::from_millis(250)) {
+                Ok(cmd) => match cmd {
+                    WorkerCmd::Connect {
+                        host,
+                        auto_sync_clock,
+                    } => {
+                        if let Some(old) = client.take() {
+                            old.disconnect();
                         }
-                        Err(e) => {
-                            let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
-                        }
-                    }
-                }
-                WorkerCmd::Disconnect => {
-                    if let Some(c) = client.take() {
-                        c.disconnect();
-                    }
-                    let _ = evt_tx.send(WorkerEvent::Disconnected(
-                        "카메라 연결이 해제되었습니다.".to_string(),
-                    ));
-                }
-                WorkerCmd::Heartbeat => {
-                    if let Some(ref mut c) = client {
-                        let notes = c.poll_notifications();
-                        for n in notes {
-                            if n.kind == "video_record_complete" {
-                                let _ = evt_tx.send(WorkerEvent::RecordingState {
-                                    recording: false,
-                                    secs: 0,
-                                    message: "녹화가 저장되었습니다.".to_string(),
-                                });
-                            } else if n.kind == "photo_taken" {
-                                let _ = evt_tx.send(WorkerEvent::Info("사진이 저장되었습니다.".to_string()));
-                            }
-                        }
-                        if let Ok(b) = c.get_battery() {
-                            let _ = evt_tx.send(WorkerEvent::Battery(b));
-                        }
-                    }
-                }
-                WorkerCmd::RestartLiveView => {
-                    if let Some(ref mut c) = client {
-                        match c.start_live_view() {
-                            Ok(()) => {
-                                let _ = evt_tx.send(WorkerEvent::RestartLiveReceiver(c.rtsp_url()));
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("라이브뷰 시작 실패: {e}")));
-                            }
-                        }
-                    }
-                }
-                WorkerCmd::SelectMode(mode) => {
-                    if let Some(ref mut c) = client {
-                        let res = (|| -> anyhow::Result<BTreeMap<String, String>> {
-                            c.set_setting("system_mode", mode.system_mode())?;
-                            match mode {
-                                ShootMode::Video => {
-                                    let _ = c.set_setting("timelapse_video", "off");
-                                }
-                                ShootMode::TimelapseVideo => {
-                                    c.set_setting("timelapse_video", "1")?;
-                                }
-                                _ => {
-                                    if let Some(cap) = mode.capture_mode() {
-                                        c.set_setting("capture_mode", cap)?;
+                        photo_deadline = None;
+                        video_save_deadline = None;
+                        match YiClient::connect(&host, DEFAULT_PORT) {
+                            Ok(mut c) => {
+                                let clock_note = if auto_sync_clock {
+                                    match c.sync_clock_now() {
+                                        Ok(t) => format!(" (시간 동기화: {t})"),
+                                        Err(_) => String::new(),
                                     }
-                                }
-                            }
-                            let _ = c.start_live_view();
-                            c.get_all_settings()
-                        })();
-                        match res {
-                            Ok(settings) => {
-                                let _ = evt_tx.send(WorkerEvent::SettingsUpdated {
+                                } else {
+                                    String::new()
+                                };
+                                let settings = c.get_all_settings().unwrap_or_default();
+                                let battery = c.get_battery().ok();
+                                let sd_space = c.get_sd_space().ok();
+                                let is_recording =
+                                    settings.get("app_status").map(String::as_str) == Some("record");
+                                let is_tl_photo = settings
+                                    .get("precise_cont_capturing")
+                                    .map(String::as_str)
+                                    == Some("on");
+                                let record_secs = if is_recording {
+                                    c.get_record_time_seconds().unwrap_or(0)
+                                } else {
+                                    0
+                                };
+                                let vf_started = c.start_live_view().is_ok();
+                                let host_str = c.host().to_string();
+                                last_heartbeat = Instant::now();
+                                client = Some(c);
+                                let _ = evt_tx.send(WorkerEvent::Connected {
+                                    host: host_str,
                                     settings,
-                                    restart_vf: true,
-                                    message: format!("{} 모드로 전환했습니다.", mode.label_ko()),
+                                    battery,
+                                    sd_space,
+                                    is_recording,
+                                    is_tl_photo,
+                                    record_secs,
+                                    vf_started,
+                                    message: format!("카메라 연결 완료{clock_note}"),
                                 });
                             }
                             Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("모드 전환 실패: {e}")));
+                                let _ = evt_tx.send(WorkerEvent::Error(format!("{e:#}")));
                             }
                         }
                     }
-                }
-                WorkerCmd::TriggerShutter {
-                    mode,
-                    currently_recording,
-                    currently_tl_photo,
-                } => {
-                    if let Some(ref mut c) = client {
-                        if mode.is_video_family() {
-                            if currently_recording {
-                                match c.stop_recording() {
-                                    Ok(()) => {
-                                        let _ = evt_tx.send(WorkerEvent::RecordingState {
-                                            recording: false,
-                                            secs: 0,
-                                            message: "녹화를 중지했습니다.".to_string(),
-                                        });
-                                        if let Ok(sd) = c.get_sd_space() {
-                                            let _ = evt_tx.send(WorkerEvent::SdSpace(sd));
-                                        }
-                                        if c.start_live_view().is_ok() {
-                                            let _ = evt_tx
-                                                .send(WorkerEvent::RestartLiveReceiver(c.rtsp_url()));
-                                        }
-                                    }
-                                    Err(e) => {
-                                        let _ = evt_tx.send(WorkerEvent::Error(format!("녹화 중지 실패: {e}")));
-                                    }
+                    WorkerCmd::Disconnect => {
+                        if let Some(c) = client.take() {
+                            c.disconnect();
+                        }
+                        photo_deadline = None;
+                        video_save_deadline = None;
+                        let _ = evt_tx.send(WorkerEvent::Disconnected(
+                            "카메라 연결이 해제되었습니다.".to_string(),
+                        ));
+                    }
+                    WorkerCmd::RestartLiveView => {
+                        if let Some(ref mut c) = client {
+                            match c.start_live_view() {
+                                Ok(()) => {
+                                    let _ = evt_tx.send(WorkerEvent::RestartLiveReceiver(c.rtsp_url()));
                                 }
-                            } else {
-                                match c.start_recording() {
-                                    Ok(()) => {
-                                        let _ = evt_tx.send(WorkerEvent::RecordingState {
-                                            recording: true,
-                                            secs: 0,
-                                            message: "녹화를 시작했습니다.".to_string(),
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = evt_tx.send(WorkerEvent::Error(format!("녹화 시작 실패: {e}")));
-                                    }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::Error(format!("라이브뷰 시작 실패: {e}")));
                                 }
                             }
-                        } else if mode == ShootMode::TimelapsePhoto {
-                            if currently_tl_photo {
-                                match c.stop_timelapse_photo() {
-                                    Ok(()) => {
-                                        let _ = evt_tx.send(WorkerEvent::TimelapsePhotoState {
-                                            running: false,
-                                            message: "타임랩스 사진 촬영을 중지했습니다.".to_string(),
-                                        });
+                        }
+                    }
+                    WorkerCmd::SelectMode(mode) => {
+                        if let Some(ref mut c) = client {
+                            let res = (|| -> anyhow::Result<BTreeMap<String, String>> {
+                                c.set_setting("system_mode", mode.system_mode())?;
+                                match mode {
+                                    ShootMode::Video => {
+                                        let _ = c.set_setting("timelapse_video", "off");
                                     }
-                                    Err(e) => {
-                                        let _ = evt_tx.send(WorkerEvent::Error(format!("중지 실패: {e}")));
+                                    ShootMode::TimelapseVideo => {
+                                        c.set_setting("timelapse_video", "1")?;
+                                    }
+                                    _ => {
+                                        if let Some(cap) = mode.capture_mode() {
+                                            c.set_setting("capture_mode", cap)?;
+                                        }
+                                    }
+                                }
+                                let _ = c.start_live_view();
+                                c.get_all_settings()
+                            })();
+                            match res {
+                                Ok(settings) => {
+                                    let _ = evt_tx.send(WorkerEvent::SettingsUpdated {
+                                        settings,
+                                        restart_vf: true,
+                                        message: format!("{} 모드로 전환했습니다.", mode.label_ko()),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::Error(format!("모드 전환 실패: {e}")));
+                                }
+                            }
+                        }
+                    }
+                    WorkerCmd::TriggerShutter {
+                        mode,
+                        currently_recording,
+                        currently_tl_photo,
+                        selftime_secs,
+                    } => {
+                        if let Some(ref mut c) = client {
+                            if mode.is_video_family() {
+                                if currently_recording {
+                                    let _ = evt_tx.send(WorkerEvent::RecordingState {
+                                        recording: true,
+                                        saving: true,
+                                        secs: 0,
+                                        gallery_dirty: false,
+                                        message: "녹화 파일을 SD카드에 저장하는 중...".to_string(),
+                                    });
+                                    match c.stop_recording() {
+                                        Ok(()) => {
+                                            video_save_deadline = Some(Instant::now() + Duration::from_millis(2500));
+                                        }
+                                        Err(e) => {
+                                            let _ = evt_tx.send(WorkerEvent::Error(format!("녹화 중지 실패: {e}")));
+                                        }
+                                    }
+                                } else {
+                                    match c.start_recording() {
+                                        Ok(()) => {
+                                            let _ = evt_tx.send(WorkerEvent::RecordingState {
+                                                recording: true,
+                                                saving: false,
+                                                secs: 0,
+                                                gallery_dirty: false,
+                                                message: "녹화를 시작했습니다.".to_string(),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = evt_tx.send(WorkerEvent::Error(format!("녹화 시작 실패: {e}")));
+                                        }
+                                    }
+                                }
+                            } else if mode == ShootMode::TimelapsePhoto {
+                                if currently_tl_photo {
+                                    match c.stop_timelapse_photo() {
+                                        Ok(()) => {
+                                            let _ = evt_tx.send(WorkerEvent::TimelapsePhotoState {
+                                                running: false,
+                                                gallery_dirty: true,
+                                                message: "타임랩스 사진 촬영을 중지했습니다.".to_string(),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = evt_tx.send(WorkerEvent::Error(format!("중지 실패: {e}")));
+                                        }
+                                    }
+                                } else {
+                                    match c.take_photo() {
+                                        Ok(()) => {
+                                            let _ = evt_tx.send(WorkerEvent::TimelapsePhotoState {
+                                                running: true,
+                                                gallery_dirty: false,
+                                                message: "타임랩스 사진 촬영을 시작했습니다.".to_string(),
+                                            });
+                                        }
+                                        Err(e) => {
+                                            let _ = evt_tx.send(WorkerEvent::Error(format!("촬영 시작 실패: {e}")));
+                                        }
                                     }
                                 }
                             } else {
+                                // 일반/연사/타이머 사진: photo_taken 수신 전까지 SD카드 저장 보호
+                                let _ = evt_tx.send(WorkerEvent::PhotoCaptureState {
+                                    capturing: true,
+                                    gallery_dirty: false,
+                                    message: "사진 촬영 및 SD카드 저장 중...".to_string(),
+                                });
                                 match c.take_photo() {
                                     Ok(()) => {
-                                        let _ = evt_tx.send(WorkerEvent::TimelapsePhotoState {
-                                            running: true,
-                                            message: "타임랩스 사진 촬영을 시작했습니다.".to_string(),
-                                        });
+                                        let extra = if mode == ShootMode::Timer { selftime_secs } else { 0 };
+                                        photo_deadline = Some(Instant::now() + Duration::from_secs(8 + extra));
                                     }
                                     Err(e) => {
-                                        let _ = evt_tx.send(WorkerEvent::Error(format!("촬영 시작 실패: {e}")));
+                                        photo_deadline = None;
+                                        let _ = evt_tx.send(WorkerEvent::Error(format!("사진 촬영 실패: {e}")));
                                     }
                                 }
                             }
-                        } else {
-                            match c.take_photo() {
+                        }
+                    }
+                    WorkerCmd::SyncClock => {
+                        if let Some(ref mut c) = client {
+                            match c.sync_clock_now().and_then(|_| c.get_all_settings()) {
+                                Ok(settings) => {
+                                    let _ = evt_tx.send(WorkerEvent::SettingsUpdated {
+                                        settings,
+                                        restart_vf: false,
+                                        message: "카메라 시계를 현재 PC 시간으로 동기화했습니다.".to_string(),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::Error(format!("시간 동기화 실패: {e}")));
+                                }
+                            }
+                        }
+                    }
+                    WorkerCmd::FetchOptions(key) => {
+                        if let Some(ref mut c) = client {
+                            match c.get_setting_options(&key) {
+                                Ok(opts) => {
+                                    let _ = evt_tx.send(WorkerEvent::OptionsLoaded(opts));
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::Error(format!("옵션 조회 실패: {e}")));
+                                }
+                            }
+                        }
+                    }
+                    WorkerCmd::ApplySetting { key, value } => {
+                        if let Some(ref mut c) = client {
+                            match c.set_setting(&key, &value).and_then(|_| c.get_all_settings()) {
+                                Ok(settings) => {
+                                    let restart_vf = matches!(
+                                        key.as_str(),
+                                        "video_resolution"
+                                            | "video_standard"
+                                            | "preview_status"
+                                            | "dual_stream_status"
+                                    );
+                                    if restart_vf {
+                                        let _ = c.start_live_view();
+                                    }
+                                    let _ = evt_tx.send(WorkerEvent::SettingsUpdated {
+                                        settings,
+                                        restart_vf,
+                                        message: format!(
+                                            "{} 설정을 {}로 변경했습니다.",
+                                            label_for_key(&key),
+                                            label_for_value(&value)
+                                        ),
+                                    });
+                                }
+                                Err(e) => {
+                                    let _ = evt_tx.send(WorkerEvent::Error(format!("설정 변경 실패: {e}")));
+                                }
+                            }
+                        }
+                    }
+                    WorkerCmd::RefreshGallery => {
+                        if let Some(ref mut c) = client {
+                            // 직전 저장 flush를 위한 짧은 안정화 대기
+                            thread::sleep(Duration::from_millis(350));
+                            let host = c.host().to_string();
+                            let tcp_items = c.list_media_files().ok();
+                            let final_items = match tcp_items {
+                                Some(list) if !list.is_empty() => list,
+                                _ => list_media_via_http(&host, 80).unwrap_or_default(),
+                            };
+                            let _ = evt_tx.send(WorkerEvent::GalleryLoaded(final_items));
+                        }
+                    }
+                    WorkerCmd::DownloadFile { item, dest_dir } => {
+                        if let Some(ref c) = client {
+                            let host = c.host().to_string();
+                            let tx_clone = evt_tx.clone();
+                            thread::spawn(move || {
+                                if let Err(e) = std::fs::create_dir_all(&dest_dir) {
+                                    let _ = tx_clone.send(WorkerEvent::DownloadFailed {
+                                        remote_path: item.remote_path,
+                                        error: format!("저장 폴더 생성 실패: {e}"),
+                                    });
+                                    return;
+                                }
+                                let dest_path = dest_dir.join(&item.name);
+                                let rpath = item.remote_path.clone();
+                                match download_file_http(
+                                    &host,
+                                    80,
+                                    &item.http_path,
+                                    item.size_bytes,
+                                    &dest_path,
+                                    |p| {
+                                        let _ = tx_clone.send(WorkerEvent::DownloadProgress {
+                                            remote_path: rpath.clone(),
+                                            progress: p,
+                                        });
+                                    },
+                                ) {
+                                    Ok(_) => {
+                                        let _ = tx_clone.send(WorkerEvent::DownloadFinished {
+                                            remote_path: item.remote_path,
+                                            saved_to: dest_path.display().to_string(),
+                                        });
+                                    }
+                                    Err(e) => {
+                                        let _ = tx_clone.send(WorkerEvent::DownloadFailed {
+                                            remote_path: item.remote_path,
+                                            error: format!("다운로드 실패 ({}): {e}", item.name),
+                                        });
+                                    }
+                                }
+                            });
+                        }
+                    }
+                    WorkerCmd::DeleteFile(item) => {
+                        if let Some(ref mut c) = client {
+                            match c.delete_file(&item.remote_path) {
                                 Ok(()) => {
-                                    let _ = evt_tx.send(WorkerEvent::Info("사진 촬영을 요청했습니다.".to_string()));
+                                    let _ = evt_tx.send(WorkerEvent::FileDeleted {
+                                        remote_path: item.remote_path,
+                                        name: item.name,
+                                    });
                                     if let Ok(sd) = c.get_sd_space() {
                                         let _ = evt_tx.send(WorkerEvent::SdSpace(sd));
                                     }
                                 }
                                 Err(e) => {
-                                    let _ = evt_tx.send(WorkerEvent::Error(format!("사진 촬영 실패: {e}")));
+                                    let _ = evt_tx.send(WorkerEvent::Error(format!("삭제 실패: {e}")));
                                 }
                             }
                         }
                     }
-                }
-                WorkerCmd::SyncClock => {
-                    if let Some(ref mut c) = client {
-                        match c.sync_clock_now().and_then(|_| c.get_all_settings()) {
-                            Ok(settings) => {
-                                let _ = evt_tx.send(WorkerEvent::SettingsUpdated {
-                                    settings,
-                                    restart_vf: false,
-                                    message: "카메라 시계를 현재 PC 시간으로 동기화했습니다.".to_string(),
-                                });
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("시간 동기화 실패: {e}")));
-                            }
-                        }
-                    }
-                }
-                WorkerCmd::FetchOptions(key) => {
-                    if let Some(ref mut c) = client {
-                        match c.get_setting_options(&key) {
-                            Ok(opts) => {
-                                let _ = evt_tx.send(WorkerEvent::OptionsLoaded(opts));
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("옵션 조회 실패: {e}")));
-                            }
-                        }
-                    }
-                }
-                WorkerCmd::ApplySetting { key, value } => {
-                    if let Some(ref mut c) = client {
-                        match c.set_setting(&key, &value).and_then(|_| c.get_all_settings()) {
-                            Ok(settings) => {
-                                let restart_vf = matches!(
-                                    key.as_str(),
-                                    "video_resolution"
-                                        | "video_standard"
-                                        | "preview_status"
-                                        | "dual_stream_status"
-                                );
-                                if restart_vf {
-                                    let _ = c.start_live_view();
-                                }
-                                let _ = evt_tx.send(WorkerEvent::SettingsUpdated {
-                                    settings,
-                                    restart_vf,
-                                    message: format!(
-                                        "{} 설정을 {}로 변경했습니다.",
-                                        label_for_key(&key),
-                                        label_for_value(&value)
-                                    ),
-                                });
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("설정 변경 실패: {e}")));
-                            }
-                        }
-                    }
-                }
-                WorkerCmd::RefreshGallery => {
-                    if let Some(ref mut c) = client {
-                        let host = c.host().to_string();
-                        let tcp_items = c.list_media_files().ok();
-                        let final_items = match tcp_items {
-                            Some(list) if !list.is_empty() => list,
-                            _ => list_media_via_http(&host, 80).unwrap_or_default(),
-                        };
-                        let _ = evt_tx.send(WorkerEvent::GalleryLoaded(final_items));
-                    }
-                }
-                WorkerCmd::DownloadFile { item, dest_dir } => {
-                    if let Some(ref c) = client {
-                        let host = c.host().to_string();
-                        let tx_clone = evt_tx.clone();
-                        thread::spawn(move || {
-                            if let Err(e) = std::fs::create_dir_all(&dest_dir) {
-                                let _ = tx_clone.send(WorkerEvent::DownloadFailed {
-                                    remote_path: item.remote_path,
-                                    error: format!("저장 폴더 생성 실패: {e}"),
-                                });
-                                return;
-                            }
-                            let dest_path = dest_dir.join(&item.name);
-                            let rpath = item.remote_path.clone();
-                            match download_file_http(
-                                &host,
-                                80,
-                                &item.http_path,
-                                item.size_bytes,
-                                &dest_path,
-                                |p| {
-                                    let _ = tx_clone.send(WorkerEvent::DownloadProgress {
-                                        remote_path: rpath.clone(),
-                                        progress: p,
-                                    });
-                                },
-                            ) {
-                                Ok(_) => {
-                                    let _ = tx_clone.send(WorkerEvent::DownloadFinished {
-                                        remote_path: item.remote_path,
-                                        saved_to: dest_path.display().to_string(),
-                                    });
+                    WorkerCmd::FormatSd => {
+                        if let Some(ref mut c) = client {
+                            match c.format_sd_card() {
+                                Ok(()) => {
+                                    let sd = c.get_sd_space().ok();
+                                    let _ = evt_tx.send(WorkerEvent::SdFormatted(sd));
                                 }
                                 Err(e) => {
-                                    let _ = tx_clone.send(WorkerEvent::DownloadFailed {
-                                        remote_path: item.remote_path,
-                                        error: format!("다운로드 실패 ({}): {e}", item.name),
-                                    });
+                                    let _ = evt_tx.send(WorkerEvent::Error(format!("SD 포맷 실패: {e}")));
                                 }
                             }
-                        });
+                        }
                     }
-                }
-                WorkerCmd::DeleteFile(item) => {
+                },
+                Err(RecvTimeoutError::Timeout) => {
+                    // 창이 최소화/백그라운드 상태여도 백그라운드 워커가 비동기 알림·하트비트를 계속 처리한다.
                     if let Some(ref mut c) = client {
-                        match c.delete_file(&item.remote_path) {
-                            Ok(()) => {
-                                let _ = evt_tx.send(WorkerEvent::FileDeleted {
-                                    remote_path: item.remote_path,
-                                    name: item.name,
+                        let notes = c.poll_notifications();
+                        for n in notes {
+                            match n.kind.as_str() {
+                                "photo_taken" => {
+                                    photo_deadline = None;
+                                    let msg = match n.param.as_deref().and_then(|p| p.rsplit('/').next()) {
+                                        Some(fname) => format!("사진 저장 완료: {fname}"),
+                                        None => "사진이 SD카드에 저장되었습니다.".to_string(),
+                                    };
+                                    let _ = evt_tx.send(WorkerEvent::PhotoCaptureState {
+                                        capturing: false,
+                                        gallery_dirty: true,
+                                        message: msg,
+                                    });
+                                    if let Ok(sd) = c.get_sd_space() {
+                                        let _ = evt_tx.send(WorkerEvent::SdSpace(sd));
+                                    }
+                                }
+                                "video_record_complete" => {
+                                    video_save_deadline = None;
+                                    let _ = evt_tx.send(WorkerEvent::RecordingState {
+                                        recording: false,
+                                        saving: false,
+                                        secs: 0,
+                                        gallery_dirty: true,
+                                        message: "녹화가 SD카드에 안전하게 저장되었습니다.".to_string(),
+                                    });
+                                    if let Ok(sd) = c.get_sd_space() {
+                                        let _ = evt_tx.send(WorkerEvent::SdSpace(sd));
+                                    }
+                                    if c.start_live_view().is_ok() {
+                                        let _ = evt_tx.send(WorkerEvent::RestartLiveReceiver(c.rtsp_url()));
+                                    }
+                                }
+                                "precise_cont_complete" => {
+                                    let _ = evt_tx.send(WorkerEvent::TimelapsePhotoState {
+                                        running: false,
+                                        gallery_dirty: true,
+                                        message: "타임랩스 사진 촬영이 저장·종료되었습니다.".to_string(),
+                                    });
+                                }
+                                "card_removed" => {
+                                    let _ = evt_tx.send(WorkerEvent::Error("SD카드가 분리되었습니다.".to_string()));
+                                }
+                                "card_insert" => {
+                                    let _ = evt_tx.send(WorkerEvent::Info("SD카드가 인식되었습니다.".to_string()));
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        // 안전 타임아웃 만료 처리 (일부 펌웨어에서 알림 누락 시 교착 방지)
+                        if let Some(deadline) = photo_deadline {
+                            if Instant::now() >= deadline {
+                                photo_deadline = None;
+                                let _ = evt_tx.send(WorkerEvent::PhotoCaptureState {
+                                    capturing: false,
+                                    gallery_dirty: true,
+                                    message: "사진 저장 처리가 완료되었습니다.".to_string(),
                                 });
                                 if let Ok(sd) = c.get_sd_space() {
                                     let _ = evt_tx.send(WorkerEvent::SdSpace(sd));
                                 }
                             }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("삭제 실패: {e}")));
+                        }
+                        if let Some(deadline) = video_save_deadline {
+                            if Instant::now() >= deadline {
+                                video_save_deadline = None;
+                                let _ = evt_tx.send(WorkerEvent::RecordingState {
+                                    recording: false,
+                                    saving: false,
+                                    secs: 0,
+                                    gallery_dirty: true,
+                                    message: "녹화 저장 처리가 완료되었습니다.".to_string(),
+                                });
+                                if let Ok(sd) = c.get_sd_space() {
+                                    let _ = evt_tx.send(WorkerEvent::SdSpace(sd));
+                                }
+                                if c.start_live_view().is_ok() {
+                                    let _ = evt_tx.send(WorkerEvent::RestartLiveReceiver(c.rtsp_url()));
+                                }
+                            }
+                        }
+
+                        // 15초 주기 Keepalive (사진 저장 중이 아닐 때만 전송)
+                        if photo_deadline.is_none()
+                            && video_save_deadline.is_none()
+                            && last_heartbeat.elapsed() >= Duration::from_secs(15)
+                        {
+                            last_heartbeat = Instant::now();
+                            if let Ok(b) = c.get_battery() {
+                                let _ = evt_tx.send(WorkerEvent::Battery(b));
                             }
                         }
                     }
                 }
-                WorkerCmd::FormatSd => {
-                    if let Some(ref mut c) = client {
-                        match c.format_sd_card() {
-                            Ok(()) => {
-                                let sd = c.get_sd_space().ok();
-                                let _ = evt_tx.send(WorkerEvent::SdFormatted(sd));
-                            }
-                            Err(e) => {
-                                let _ = evt_tx.send(WorkerEvent::Error(format!("SD 포맷 실패: {e}")));
-                            }
-                        }
-                    }
-                }
+                Err(RecvTimeoutError::Disconnected) => break,
             }
         }
     });

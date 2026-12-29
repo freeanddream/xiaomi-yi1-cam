@@ -171,9 +171,7 @@ fun YiAppScreen(viewModel: YiCameraViewModel) {
                         selected = selectedTab == 1,
                         onClick = {
                             selectedTab = 1
-                            if (state.mediaFiles.isEmpty() && !state.isLoadingMedia) {
-                                viewModel.refreshGallery()
-                            }
+                            viewModel.onGalleryTabOpened()
                         },
                         icon = { Icon(Icons.Default.PhotoLibrary, contentDescription = "갤러리") },
                         label = { Text("갤러리") }
@@ -376,11 +374,24 @@ private fun ControlTab(state: YiUiState, viewModel: YiCameraViewModel) {
                         .background(Color(0xCC000000))
                         .padding(horizontal = 10.dp, vertical = 4.dp)
                 )
+            } else if (state.isPhotoCapturing || state.isSavingMedia) {
+                Text(
+                    text = "SD카드 저장 중...",
+                    color = Color(0xFFFFCA28),
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xCC000000))
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                )
             }
 
             // 우상단 라이브뷰 새로고침 버튼
             IconButton(
                 onClick = { viewModel.restartLiveView() },
+                enabled = !state.isPhotoCapturing && !state.isSavingMedia,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(6.dp)
@@ -437,7 +448,7 @@ private fun ControlTab(state: YiUiState, viewModel: YiCameraViewModel) {
                 FilterChip(
                     selected = mode == m,
                     onClick = { viewModel.selectShootMode(m) },
-                    enabled = !state.isBusy && !state.isRecording && !state.isTimelapsePhotoRunning,
+                    enabled = !state.isBusy && !state.isCaptureOrSaving,
                     label = { Text(m.labelKo) }
                 )
             }
@@ -453,6 +464,7 @@ private fun ControlTab(state: YiUiState, viewModel: YiCameraViewModel) {
             contentAlignment = Alignment.Center
         ) {
             val activeStop = state.isRecording || state.isTimelapsePhotoRunning
+            val savingNow = state.isPhotoCapturing || state.isSavingMedia
             Box(
                 modifier = Modifier
                     .size(84.dp)
@@ -461,12 +473,12 @@ private fun ControlTab(state: YiUiState, viewModel: YiCameraViewModel) {
                     .padding(6.dp)
                     .clip(if (activeStop) RoundedCornerShape(14.dp) else CircleShape)
                     .background(if (isVideoFamily || activeStop) YiRed else Color.White)
-                    .clickable(enabled = !state.isBusy) { viewModel.triggerShutter() },
+                    .clickable(enabled = !state.isBusy && !savingNow) { viewModel.triggerShutter() },
                 contentAlignment = Alignment.Center
             ) {
-                if (state.isBusy) {
+                if (state.isBusy || savingNow) {
                     CircularProgressIndicator(
-                        color = if (isVideoFamily) Color.White else Color.Black,
+                        color = if (isVideoFamily || activeStop) Color.White else Color.Black,
                         strokeWidth = 3.dp,
                         modifier = Modifier.size(28.dp)
                     )
@@ -499,6 +511,60 @@ private fun GalleryTab(state: YiUiState, viewModel: YiCameraViewModel) {
     }
 
     Column(modifier = Modifier.fillMaxSize()) {
+        // 촬영·저장 보호 배너 (Yi 1세대 SD카드 쓰기 충돌 방지)
+        if (state.isRecording || state.isTimelapsePhotoRunning) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF3A1E1E)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = if (state.isRecording) {
+                            "● 녹화 진행 중 (${YiSettingLabels.formatDuration(state.recordSeconds)})"
+                        } else {
+                            "● 타임랩스 사진 촬영 진행 중"
+                        },
+                        color = YiRed,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "촬영 중 SD카드를 조회하면 저장이 중단되거나 파일이 누락될 수 있어 갤러리 갱신을 안전하게 보호 중입니다.",
+                        color = Color(0xFFFFCDD2),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Button(
+                        onClick = { viewModel.stopCaptureAndRefreshGallery() },
+                        colors = ButtonDefaults.buttonColors(containerColor = YiRed, contentColor = Color.White),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("촬영 중지 후 안전하게 갤러리 불러오기", fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+        } else if (state.isPhotoCapturing || state.isSavingMedia) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF263222)),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(color = YiGreen, strokeWidth = 2.dp, modifier = Modifier.size(20.dp))
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "방금 촬영한 파일을 SD카드에 저장하는 중입니다. 완료 즉시 목록을 자동으로 불러옵니다.",
+                        color = Color(0xFFDCEDC8),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                }
+            }
+        }
+
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -511,8 +577,15 @@ private fun GalleryTab(state: YiUiState, viewModel: YiCameraViewModel) {
                 FilterChip(selected = filter == 1, onClick = { filter = 1 }, label = { Text("사진") })
                 FilterChip(selected = filter == 2, onClick = { filter = 2 }, label = { Text("동영상") })
             }
-            IconButton(onClick = { viewModel.refreshGallery() }, enabled = !state.isLoadingMedia) {
-                Icon(Icons.Default.Refresh, contentDescription = "새로고침", tint = YiGreen)
+            IconButton(
+                onClick = { viewModel.refreshGallery() },
+                enabled = !state.isLoadingMedia && !state.isCaptureOrSaving
+            ) {
+                Icon(
+                    Icons.Default.Refresh,
+                    contentDescription = "새로고침",
+                    tint = if (state.isCaptureOrSaving) Color(0xFF546E7A) else YiGreen
+                )
             }
         }
 
@@ -580,13 +653,13 @@ private fun GalleryTab(state: YiUiState, viewModel: YiCameraViewModel) {
                                 }
                                 IconButton(
                                     onClick = { viewModel.downloadMedia(media) },
-                                    enabled = progress == null
+                                    enabled = progress == null && !state.isCaptureOrSaving
                                 ) {
                                     Icon(Icons.Default.Download, contentDescription = "저장", tint = YiGreen)
                                 }
                                 IconButton(
                                     onClick = { deleteTarget = media },
-                                    enabled = progress == null && !state.isBusy
+                                    enabled = progress == null && !state.isBusy && !state.isCaptureOrSaving
                                 ) {
                                     Icon(Icons.Default.Delete, contentDescription = "삭제", tint = YiRed)
                                 }

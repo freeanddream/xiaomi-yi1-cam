@@ -824,14 +824,23 @@ mod tests {
 
         let handle = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut req_buf = [0u8; 512];
-            let _ = sock.read(&mut req_buf);
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 256];
+            while !req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+            }
             let header = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {payload_len}\r\nConnection: close\r\n\r\n"
             );
             sock.write_all(header.as_bytes()).unwrap();
             sock.write_all(&payload).unwrap();
             sock.flush().unwrap();
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            let _ = sock.read(&mut tmp);
         });
 
         let tmp_file = std::env::temp_dir().join("yi_cam_rs_download_test.bin");

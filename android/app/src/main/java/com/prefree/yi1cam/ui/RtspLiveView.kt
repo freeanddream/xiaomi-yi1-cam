@@ -13,6 +13,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -22,6 +23,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -35,8 +39,8 @@ import kotlinx.coroutines.delay
 
 /**
  * Media3 ExoPlayer RTSP 라이브뷰 컴포저블.
- * Yi 1세대(rtsp://192.168.42.1/live)를 저지연 버퍼로 재생하고,
- * 일시적 스트림 중단 시 TCP ↔ UDP 폴백으로 자동 복구한다.
+ * 백그라운드 전환(ON_STOP) 시 디코더를 깔끔히 멈추고 포그라운드 복귀(ON_START) 시
+ * 자동으로 다시 스트림을 연결해 백그라운드 촬영/연결 유지와 충돌하지 않도록 한다.
  */
 @OptIn(UnstableApi::class)
 @Composable
@@ -47,26 +51,43 @@ fun RtspLiveView(
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var isForeground by remember { mutableStateOf(true) }
     var isBuffering by remember { mutableStateOf(true) }
     var streamError by remember { mutableStateOf<String?>(null) }
-    var useTcp by remember { mutableStateOf(false) } // Yi 1세대 기본 RTSP는 UDP가 가장 안정적, 실패 시 TCP 폴백
-    var retryTick by remember { mutableStateOf(0) }
+    var useTcp by remember { mutableStateOf(false) }
+    var retryTick by remember { mutableIntStateOf(0) }
 
     val player = remember(context) {
         val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(
-                /* minBufferMs = */ 250,
-                /* maxBufferMs = */ 1000,
-                /* bufferForPlaybackMs = */ 120,
-                /* bufferForPlaybackAfterRebufferMs = */ 200
-            )
+            .setBufferDurationsMs(250, 1000, 120, 200)
             .build()
 
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
             .build().apply {
-                volume = 0f // 라이브뷰 하울링 방지
+                volume = 0f
             }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    isForeground = true
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    isForeground = false
+                    player.stop()
+                    player.clearMediaItems()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     DisposableEffect(player) {
@@ -79,6 +100,7 @@ fun RtspLiveView(
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (!isForeground) return
                 streamError = "라이브뷰 재연결 중..."
                 useTcp = !useTcp
                 retryTick++
@@ -91,8 +113,8 @@ fun RtspLiveView(
         }
     }
 
-    LaunchedEffect(active, rtspUrl, reloadNonce, retryTick) {
-        if (!active) {
+    LaunchedEffect(active, isForeground, rtspUrl, reloadNonce, retryTick) {
+        if (!active || !isForeground) {
             player.stop()
             player.clearMediaItems()
             isBuffering = false
@@ -144,7 +166,7 @@ fun RtspLiveView(
             )
         }
 
-        if (streamError != null && active) {
+        if (streamError != null && active && isForeground) {
             Text(
                 text = streamError ?: "",
                 color = Color(0xFFFFCA28),
